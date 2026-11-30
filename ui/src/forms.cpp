@@ -71,11 +71,24 @@ std::string FormRow::accessible_text() const {
 void FormRow::draw_value(Ui &, const Rect &) {}
 float FormRow::value_width(Ui &) const { return 0; }
 
+const Theme &FormRow::colours(Ui &ui) {
+    const Theme &t = ui.theme();
+    if (!t.focus_fill || !enabled() || !ui.is_focused(this)) return t;
+    filled_ = t;
+    filled_.raised_focused = t.focus_fill_color;
+    filled_.text = t.on_focus_fill;
+    filled_.text_muted = t.on_focus_fill_muted;
+    filled_.text_disabled = t.on_focus_fill_muted;
+    filled_.placeholder = render::Color::hex(0xB4B4C0FF);  // a track on the fill
+    return filled_;
+}
+
 void FormRow::draw(Ui &ui) {
     render::Renderer &r = ui.renderer();
-    const Theme &t = ui.theme();
+    const Theme &t = colours(ui);
     const bool focused = ui.is_focused(this);
     const Rect f = frame();
+    set_focus_ring(!t.focus_fill, radius_);  // the fill is the focus there
     r.fill_rect(f, ui.fade(!enabled() ? t.surface : focused ? t.raised_focused : t.raised), radius_);
     const Rect c = content_rect();
     const float vw = std::min(value_width(ui), c.w * 0.6f);
@@ -136,7 +149,7 @@ float Toggle::value_width(Ui &) const { return style_ == Style::Switch ? 88 : 44
 
 void Toggle::draw_value(Ui &ui, const Rect &area) {
     render::Renderer &r = ui.renderer();
-    const Theme &t = ui.theme();
+    const Theme &t = colours(ui);
     const float k = std::clamp(knob_.value, 0.0f, 1.0f);
     const auto mix = [k](render::Color a, render::Color b) {
         return render::Color{a.r + (b.r - a.r) * k, a.g + (b.g - a.g) * k, a.b + (b.b - a.b) * k, a.a + (b.a - a.a) * k};
@@ -223,7 +236,7 @@ float Slider::value_width(Ui &) const { return 440; }
 
 void Slider::draw_value(Ui &ui, const Rect &area) {
     render::Renderer &r = ui.renderer();
-    const Theme &t = ui.theme();
+    const Theme &t = colours(ui);
     const render::TextStyle s = body(ui, ui.fade(enabled() ? t.text : t.text_disabled));
     text_right(ui, s, value_text(), area.right(), area);
     const Rect track{area.x, area.cy() - 4, area.w - 130, 8};
@@ -320,7 +333,7 @@ float Choice::value_width(Ui &ui) const {
 void Choice::draw_value(Ui &ui, const Rect &area) {
     if (selected_ < 0) return;
     render::Renderer &r = ui.renderer();
-    const Theme &t = ui.theme();
+    const Theme &t = colours(ui);
     const render::TextStyle s = body(ui, ui.fade(enabled() ? t.text : t.text_disabled));
     const render::TextStyle can = body(ui, ui.fade(t.text));
     const render::TextStyle cannot = body(ui, ui.fade(t.text_disabled));
@@ -365,7 +378,7 @@ float ValueRow::value_width(Ui &ui) const {
 }
 
 void ValueRow::draw_value(Ui &ui, const Rect &area) {
-    const Theme &t = ui.theme();
+    const Theme &t = colours(ui);
     const float chevron = on_click_ ? text_right(ui, body(ui, ui.fade(t.text)), "\xE2\x80\xBA", area.right(), area) : 0;
     text_right(ui, body(ui, ui.fade(t.text_muted)), value_, area.right() - (chevron > 0 ? chevron + 16 : 0), area);
 }

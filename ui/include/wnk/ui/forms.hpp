@@ -42,9 +42,13 @@ class FormRow : public View {
     virtual void draw_value(Ui &ui, const Rect &area);
     // Width the value part needs, so the label does not run under it.
     virtual float value_width(Ui &ui) const;
+    // The theme to draw with: the Ui's, or (Theme::focus_fill, while focused) one whose text, marks and
+    // tracks read on the fill.
+    const Theme &colours(Ui &ui);
 
  private:
     std::string label_, description_;
+    Theme filled_;
 };
 
 class Toggle : public FormRow {

@@ -49,6 +49,12 @@ struct Theme {
     render::Color toast = render::Color::hex(0x000000C4);       // the toast's pill (an app may make it opaque)
     render::Color toast_text = render::Color::hex(0xF2F5FAFF);
     float toast_bottom = 190;  // the pill's top, this far above the screen's bottom edge
+    // Form rows (Toggle, Slider, Choice, ValueRow) show focus as a solid fill instead of the ring, their
+    // text and marks in the on_focus_fill colours.
+    bool focus_fill = false;
+    render::Color focus_fill_color = render::Color::hex(0xFFFFFFFF);
+    render::Color on_focus_fill = render::Color::hex(0x0B0B0FFF);
+    render::Color on_focus_fill_muted = render::Color::hex(0x3A3A46FF);
     render::Color placeholder = render::Color::hex(0x2B3956FF);
     float radius = 16;
     float ring_width = 6;

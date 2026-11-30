@@ -46,6 +46,9 @@ struct Theme {
     render::Color accent = render::Color::hex(0x7CC4FFFF);
     render::Color focus_ring = render::Color::hex(0xFFD54AFF);
     render::Color scrim = render::Color::hex(0x000000B0);
+    render::Color toast = render::Color::hex(0x000000C4);       // the toast's pill (an app may make it opaque)
+    render::Color toast_text = render::Color::hex(0xF2F5FAFF);
+    float toast_bottom = 190;  // the pill's top, this far above the screen's bottom edge
     render::Color placeholder = render::Color::hex(0x2B3956FF);
     float radius = 16;
     float ring_width = 6;

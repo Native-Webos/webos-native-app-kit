@@ -599,11 +599,11 @@ void Ui::draw_toasts() {
     if (age < kToastFadeIn) a = static_cast<float>(age / kToastFadeIn);
     if (t.duration_ms - age < kToastFadeOut) a = std::min(a, static_cast<float>((t.duration_ms - age) / kToastFadeOut));
     a = std::clamp(a, 0.0f, 1.0f);
-    render::TextStyle s{theme_.bold, theme_.text_size, theme_.text.with_alpha(a)};
+    render::TextStyle s{theme_.bold, theme_.text_size, theme_.toast_text.with_alpha(theme_.toast_text.a * a)};
     const float w = r_.measure_text(s, t.text);
     const float h = r_.line_height(s) + 36;
-    const Rect box{(canvas_.w - w) * 0.5f - 44, canvas_.h - 190 + (1 - a) * 16, w + 88, h};
-    r_.fill_rect(box, render::Color::hex(0x000000E0).with_alpha(0.88f * a), h * 0.5f);
+    const Rect box{(canvas_.w - w) * 0.5f - 44, canvas_.h - theme_.toast_bottom + (1 - a) * 16, w + 88, h};
+    r_.fill_rect(box, theme_.toast.with_alpha(theme_.toast.a * a), h * 0.5f);
     r_.draw_text(s, {box.x + 44, box.y + 18 + r_.ascent(s)}, t.text);
 }
 

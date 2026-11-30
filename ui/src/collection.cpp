@@ -26,7 +26,9 @@ void CollectionView::set_items(size_t count, Factory factory) {
     if (had_focus && count_ > 0) {
         // Move focus straight to the replacement cell so it never wanders out of the collection.
         if (View *c = realize_one(*u, focused_index_)) {
-            ensure_visible(focused_index_, false);
+            // Not while the pointer is in use: the list stays where the wheel put it (new items as
+            // thumbnails arrive would otherwise pull it back to the cell the pointer had focused).
+            if (!u->pointer_active()) ensure_visible(focused_index_, false);
             if (c->focusable() ? !u->focus(c) : !u->focus_within(c)) restore_focus_ = true;
         }
     }

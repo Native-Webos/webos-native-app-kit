@@ -467,6 +467,31 @@ TEST("navigator: push focuses the new screen, Back pops and restores the previou
     CHECK(!env.press(Action::Back));  // bottom of the stack: the app decides
 }
 
+TEST("navigator: take_top keeps the screen out of the tree, and it can be pushed again") {
+    Env env;
+    auto &nav = env.ui.root().add<Navigator>();
+    auto &home = static_cast<ButtonsScreen &>(nav.push(env.ui, std::make_unique<ButtonsScreen>(3, "home")));
+    env.frame();
+    CHECK(!nav.take_top(env.ui));  // the bottom stays
+    env.press(Action::Right);
+    auto *player = &static_cast<ButtonsScreen &>(nav.push(env.ui, std::make_unique<ButtonsScreen>(2, "player")));
+    env.frame();
+    env.press(Action::Right);
+    std::unique_ptr<Screen> kept = nav.take_top(env.ui);
+    CHECK(kept.get() == player);
+    CHECK_EQ(nav.depth(), size_t{1});
+    env.frames(30);
+    CHECK(env.ui.is_focused(home.buttons[1]));
+    CHECK(player->buttons[1] != nullptr);  // alive, out of the tree
+    nav.push(env.ui, std::move(kept));
+    env.frame();
+    CHECK_EQ(nav.depth(), size_t{2});
+    CHECK(env.ui.has_focus_within(player));
+    CHECK(env.press(Action::Back));
+    env.frames(30);
+    CHECK(env.ui.is_focused(home.buttons[1]));
+}
+
 TEST("navigator: a click handler may pop the screen its button lives on") {
     Env env;
     auto &nav = env.ui.root().add<Navigator>();

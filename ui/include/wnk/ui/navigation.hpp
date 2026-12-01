@@ -41,6 +41,10 @@ class Navigator : public View {
     bool pop(Ui &ui);
     // Pops everything above the bottom screen.
     void pop_to_root(Ui &ui);
+    // Pops the top screen (unless it is the last) without destroying it: the caller owns it, out of
+    // the tree (no fade-out), and may push it again later: focus then goes into it as for a new
+    // screen (its on_show runs again and may place it). Null at the bottom.
+    std::unique_ptr<Screen> take_top(Ui &ui);
     size_t depth() const { return stack_.size(); }
     Screen *top() const { return stack_.empty() ? nullptr : stack_.back(); }
 

@@ -69,6 +69,24 @@ bool Navigator::pop(Ui &ui) {
     return true;
 }
 
+std::unique_ptr<Screen> Navigator::take_top(Ui &ui) {
+    if (stack_.size() <= 1) return nullptr;
+    Screen *gone = stack_.back();
+    stack_.pop_back();
+    Screen *now = stack_.back();
+    now->set_visible(true);
+    now->set_opacity(1);
+    now->set_translation({0, 0});
+    gone->on_hide(ui);
+    ui.focus_within(now);
+    std::unique_ptr<View> owned = take_child(gone);
+    enter_ = Tween{};
+    ui.snap_focus_ring();
+    now->on_show(ui);
+    if (on_change) on_change(ui, *now);
+    return std::unique_ptr<Screen>(static_cast<Screen *>(owned.release()));
+}
+
 void Navigator::pop_to_root(Ui &ui) {
     while (stack_.size() > 1) pop(ui);
 }

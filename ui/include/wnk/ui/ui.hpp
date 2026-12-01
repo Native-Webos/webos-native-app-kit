@@ -185,6 +185,10 @@ class Ui {
     // A transient message at the bottom of the screen; queued if one is already showing.
     void toast(std::string text, double duration_ms = 2500);
     bool toast_visible() const { return !toasts_.empty(); }
+    // The span of the screen toasts are centred in, from `left` to `right` (canvas pixels), so they
+    // stay clear of a side panel; (0, 0): the whole width, the default. A toast wider than the span
+    // still stays on the screen.
+    void set_toast_span(float left, float right) { toast_left_ = left, toast_right_ = right; }
 
     // ---- helpers for widgets -----------------------------------------------------------------------
     // Destroys `v` at the start of the next entry point (handle/update/draw/sync).
@@ -250,6 +254,7 @@ class Ui {
         double shown_at = -1;
     };
     std::deque<Toast> toasts_;
+    float toast_left_ = 0, toast_right_ = 0;  // set_toast_span
     // Pointer.
     bool pointer_active_ = false;
     std::vector<ViewId> rehovered_;  // views a frame's re-hover focused since the pointer last moved or scrolled

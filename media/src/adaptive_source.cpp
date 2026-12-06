@@ -696,13 +696,33 @@ struct AdaptiveSource::Impl {
         }
     }
 
+    // HLS: some live servers (IPTV restreamers) move their window on without moving
+    // EXT-X-MEDIA-SEQUENCE (left out, or stuck), so a reloaded list numbers its new segments like the
+    // old ones and nothing would ever be appended: playback stops when the first window runs out.
+    // When no listed number is newer but the list still holds `cur`'s last segment (same URL and
+    // range), the list is renumbered from that segment, so what follows it counts as new.
+    static void renumber_by_url(const Rendition &cur, std::vector<MediaSegment> &fresh) {
+        if (cur.segments.empty() || fresh.empty()) return;
+        const MediaSegment &tail = cur.segments.back();
+        if (std::any_of(fresh.begin(), fresh.end(), [&](const MediaSegment &s) { return s.number > tail.number; })) return;
+        const auto same = [&](const MediaSegment &s) {
+            return s.url == tail.url && s.range.offset == tail.range.offset && s.range.length == tail.range.length;
+        };
+        const auto it = std::find_if(fresh.rbegin(), fresh.rend(), same);
+        if (it == fresh.rend() || it == fresh.rbegin()) return;  // not listed, or nothing after it
+        if (std::count_if(fresh.begin(), fresh.end(), same) != 1) return;  // ambiguous
+        const int64_t at = static_cast<int64_t>(fresh.rend() - it) - 1;
+        for (size_t k = 0; k < fresh.size(); ++k) fresh[k].number = tail.number + static_cast<int64_t>(k) - at;
+    }
+
     // Appends segments newer than `cur`'s last to it (HLS: timed on from its end) and to every
     // reader registered for that rendition; finishes them when the list has ended. pres_mutex held.
     void merge(long index, std::vector<MediaSegment> fresh, bool ended) {
         Rendition &cur = pres.renditions[static_cast<size_t>(index)];
+        const int64_t last = cur.segments.empty() ? INT64_MIN : cur.segments.back().number;
+        if (pres.format == Presentation::Format::Hls) renumber_by_url(cur, fresh);
         if (!fresh.empty()) window_first[index] = fresh.front().number;
         std::vector<net::SegmentPart> added;
-        const int64_t last = cur.segments.empty() ? INT64_MIN : cur.segments.back().number;
         for (MediaSegment &s : fresh) {
             if (s.number <= last) continue;
             if (pres.format == Presentation::Format::Hls && !cur.segments.empty()) {

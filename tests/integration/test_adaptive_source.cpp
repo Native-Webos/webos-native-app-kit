@@ -726,6 +726,42 @@ TEST("adaptive source live: HLS sliding window followed by sequence number until
     CHECK(run.seconds > 1.0);  // it had to wait for the playlist to grow
 }
 
+TEST("adaptive source live: HLS window whose EXT-X-MEDIA-SEQUENCE never moves is followed by segment URL") {
+    SKIP_UNLESS_READY();
+    const std::string d = env("WNK_TEST_FILES_DIR");
+    // An IPTV-style server: the same three-segment window over ts_000..ts_004 moving on every second,
+    // but every reload says MEDIA-SEQUENCE:0 (some leave the tag out, which means the same).
+    auto playlist = [&](int first, int count, bool end) {
+        std::string m = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n";
+        for (int i = first; i < first + count; ++i) {
+            char line[64];
+            std::snprintf(line, sizeof line, "#EXTINF:2.000000,\nts_%03d.ts\n", i);
+            m += line;
+        }
+        if (end) m += "#EXT-X-ENDLIST\n";
+        write_file(d + "/live_stuck.m3u8", m);
+    };
+    playlist(0, 3, false);
+    std::atomic<bool> stop{false};
+    std::thread server([&] {
+        for (int first = 1; first <= 2 && !stop; ++first) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            playlist(first, 3, first == 2);
+        }
+    });
+    AdaptiveSource s(options());
+    std::string err;
+    const bool opened = s.open(url("live_stuck.m3u8"), &err);
+    LiveRun run;
+    if (opened) run = play_live(s);
+    stop = true;
+    server.join();
+    REQUIRE(opened);
+    CHECK(run.end == MediaSource::Read::EndOfStream);
+    CHECK_EQ(run.video, size_t{250});  // ts_003 and ts_004 arrived though their numbers repeat old ones
+    CHECK(run.ordered && run.timed);
+}
+
 TEST("adaptive source live: HLS WebVTT subtitles follow their growing playlist") {
     SKIP_UNLESS_READY();
     const std::string d = env("WNK_TEST_FILES_DIR");

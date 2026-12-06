@@ -269,25 +269,39 @@ bool decryptable(const Rendition &r, const ContentKeys &keys) {
     return std::all_of(r.key_ids.begin(), r.key_ids.end(), [&](const std::string &k) { return keys.count(k) != 0; });
 }
 
-int choose_video(const Presentation &p, const AdaptiveSourceOptions &o) {
-    bool any_plain = false;
+namespace {
+bool any_plain_video(const Presentation &p, const AdaptiveSourceOptions &o) {
     for (const Rendition &r : p.renditions) {
-        if (r.type == TrackType::Video && r.period == 0 && decryptable(r, o.keys) && r.dolby_vision.empty()) any_plain = true;
+        if (r.type == TrackType::Video && r.period == 0 && decryptable(r, o.keys) && r.dolby_vision.empty()) return true;
     }
+    return false;
+}
+
+int codec_rank(const Rendition &r, const AdaptiveSourceOptions &o) {
+    const auto it = std::find(o.video_codecs.begin(), o.video_codecs.end(), video_codec(r));
+    return static_cast<int>(it - o.video_codecs.begin());
+}
+
+// Whether choose_video may take `r` at all, before the size and bandwidth limits.
+bool video_usable(const Rendition &r, const AdaptiveSourceOptions &o, bool any_plain) {
+    if (r.type != TrackType::Video || r.period > 0 || !decryptable(r, o.keys)) return false;
+    if (codec_rank(r, o) >= static_cast<int>(o.video_codecs.size())) return false;
+    if (r.frame_rate > o.max_frame_rate + 0.01) return false;
+    if (!o.dolby_vision && !r.dolby_vision.empty() && any_plain) return false;
+    // Profile 5 has no base layer a non-Dolby-Vision display can show (PlxNative refuses it too).
+    return o.dolby_vision || dolby_vision_profile(r.dolby_vision) != 5;
+}
+}  // namespace
+
+int choose_video(const Presentation &p, const AdaptiveSourceOptions &o) {
+    const bool any_plain = any_plain_video(p, o);
     int best = -1;
-    auto rank = [&](const Rendition &r) {
-        const auto it = std::find(o.video_codecs.begin(), o.video_codecs.end(), video_codec(r));
-        return static_cast<int>(it - o.video_codecs.begin());
-    };
+    auto rank = [&](const Rendition &r) { return codec_rank(r, o); };
     for (size_t i = 0; i < p.renditions.size(); ++i) {
         const Rendition &r = p.renditions[i];
-        if (r.type != TrackType::Video || r.period > 0 || !decryptable(r, o.keys)) continue;
-        if (rank(r) >= static_cast<int>(o.video_codecs.size())) continue;
-        if (r.height > o.max_height || r.frame_rate > o.max_frame_rate + 0.01) continue;
+        if (!video_usable(r, o, any_plain)) continue;
+        if (r.height > o.max_height) continue;
         if (o.max_bandwidth > 0 && r.bandwidth > o.max_bandwidth) continue;
-        if (!o.dolby_vision && !r.dolby_vision.empty() && any_plain) continue;
-        // Profile 5 has no base layer a non-Dolby-Vision display can show (PlxNative refuses it too).
-        if (!o.dolby_vision && dolby_vision_profile(r.dolby_vision) == 5) continue;
         if (best < 0) {
             best = static_cast<int>(i);
             continue;
@@ -310,6 +324,31 @@ int choose_video(const Presentation &p, const AdaptiveSourceOptions &o) {
         if (r.bandwidth > b.bandwidth) best = static_cast<int>(i);
     }
     return best;
+}
+
+// MediaInfo::video_variants: what choose_video would take with no size or bandwidth limit, one per
+// size and bandwidth, largest (then highest bitrate) first.
+static std::vector<VideoVariant> video_variants(const Presentation &p, const AdaptiveSourceOptions &o) {
+    const bool any_plain = any_plain_video(p, o);
+    std::vector<VideoVariant> out;
+    for (const Rendition &r : p.renditions) {
+        if (!video_usable(r, o, any_plain)) continue;
+        const bool dup = std::any_of(out.begin(), out.end(), [&](const VideoVariant &v) {
+            return v.height == r.height && v.bandwidth == r.bandwidth;
+        });
+        if (dup) continue;
+        VideoVariant v;
+        v.width = r.width;
+        v.height = r.height;
+        v.bandwidth = r.bandwidth;
+        v.frame_rate = r.frame_rate;
+        v.codec_label = r.codecs.empty() ? "avc1" : codec_entry(r.codecs, TrackType::Video);
+        out.push_back(std::move(v));
+    }
+    std::stable_sort(out.begin(), out.end(), [](const VideoVariant &a, const VideoVariant &b) {
+        return a.height != b.height ? a.height > b.height : a.bandwidth > b.bandwidth;
+    });
+    return out;
 }
 
 struct AdaptiveSource::Impl {
@@ -1649,6 +1688,7 @@ struct AdaptiveSource::Impl {
         vt.is_default = true;
         vt.title = std::to_string(v.width) + "x" + std::to_string(v.height) + " " + vt.codec_label + " " + mbps(v.bandwidth);
         info.tracks.push_back(vt);
+        info.video_variants = video_variants(pres, opt);
 
         audio_choices.clear();
         if (v.muxed_audio) {

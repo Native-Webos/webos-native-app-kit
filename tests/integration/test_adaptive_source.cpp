@@ -964,6 +964,31 @@ TEST("rung choice: hysteresis between going up and staying; limits always apply"
     CHECK_EQ(choose_rung({}, 0, 1, 0), -1);
 }
 
+TEST("adaptive source: the video variants are listed for a quality menu, whatever the limits") {
+    SKIP_UNLESS_READY();
+    AdaptiveSource all(options());
+    std::string err;
+    REQUIRE(all.open(url("l.mpd"), &err));
+    const std::vector<VideoVariant> &v = all.info().video_variants;
+    REQUIRE(v.size() >= 2);
+    for (size_t i = 1; i < v.size(); ++i) CHECK(v[i - 1].height > v[i].height ||
+                                               (v[i - 1].height == v[i].height && v[i - 1].bandwidth > v[i].bandwidth));
+    CHECK(v.front().bandwidth > 0 && v.front().width > 0);
+    // Pinned to the smallest, as the player's menu does: the same list, that rendition chosen.
+    AdaptiveSourceOptions o = options();
+    o.max_height = v.back().height;
+    o.max_bandwidth = v.back().bandwidth;
+    o.adaptive_bitrate = false;
+    AdaptiveSource pinned(o);
+    REQUIRE(pinned.open(url("l.mpd"), &err));
+    CHECK_EQ(pinned.info().video_variants.size(), v.size());
+    CHECK_EQ(pinned.info().tracks[0].height, v.back().height);
+    // A master with a single variant lists just that one.
+    AdaptiveSource hls(options());
+    REQUIRE(hls.open(url("f.m3u8"), &err));
+    CHECK_EQ(hls.info().video_variants.size(), size_t{1});
+}
+
 TEST("adaptive source: bitrate switches up on a fast link and down under a limit, seamlessly") {
     SKIP_UNLESS_READY();
     AdaptiveSourceOptions o = options();

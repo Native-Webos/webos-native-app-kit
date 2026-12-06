@@ -70,6 +70,16 @@ struct FontAttachment {
     std::shared_ptr<const std::vector<uint8_t>> data;
 };
 
+// A video rendition of an adaptive presentation (an HLS variant, a DASH Representation) the source
+// could play: what a quality menu lists. Choose one by opening the source again with limits
+// (AdaptiveSourceOptions::max_height and max_bandwidth, adaptive_bitrate off).
+struct VideoVariant {
+    int width = 0, height = 0;
+    int64_t bandwidth = 0;  // bits per second as the manifest declares
+    double frame_rate = 0;
+    std::string codec_label;  // "avc1", "hvc1", ...
+};
+
 struct MediaInfo {
     std::string uri;
     std::string container;
@@ -77,6 +87,9 @@ struct MediaInfo {
     bool seekable = false;
     std::vector<TrackInfo> tracks;
     std::vector<FontAttachment> fonts;  // for ASS tracks (TrackInfo::ass_header)
+    // Adaptive presentations: the video renditions open() could choose from (codec, Dolby Vision,
+    // frame-rate and key rules applied; size and bandwidth limits not), largest first. Empty otherwise.
+    std::vector<VideoVariant> video_variants;
 
     const TrackInfo *track(int index) const;
     // First default track of the type, else the first of the type; nullptr if none.

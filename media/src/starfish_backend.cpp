@@ -17,6 +17,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -51,12 +52,16 @@ constexpr int kAcbPlayerMse = 10, kAcbSinkMain = 0, kAcbForeground = 1;
 constexpr int kAcbUnloaded = 0, kAcbLoaded = 1, kAcbPlaying = 2, kAcbPaused = 3;
 
 using EventCb = void (*)(int type, long long num, const char *str, void *ctx);
+using EventCbNoCtx = void (*)(int type, long long num, const char *str);  // webOS 1 and 2's Load
 
 struct Api {
     void *handle = nullptr;
     void (*ctor)(void *self, const char *uid) = nullptr;
     void (*dtor)(void *self) = nullptr;
     int (*load)(void *self, const char *payload, EventCb cb, void *ctx) = nullptr;
+    // webOS 1 and 2 [VM: Beanjar 1.4.0 and 2.2.3, 2026-12-11]: only Load(const char*, callback), whose
+    // events carry no context, and a constructor without the uid (C1Ev; it ignores a second argument).
+    int (*load_no_ctx)(void *self, const char *payload, EventCbNoCtx cb) = nullptr;
     void (*feed)(void *sret, void *self, const char *payload) = nullptr;  // returns std::string via sret
     // webOS 3.x: Feed returns the pre-C++11 copy-on-write string, released with the firmware's own
     // ~basic_string (its rep is refcounted heap; the kit's static libstdc++ must not touch it).
@@ -103,9 +108,19 @@ const Api &api() {
         g_api.why = e != nullptr ? e : "dlopen libplayerAPIs.so.1 failed";
         return g_api;
     }
-    bool ok = sym(h, g_api.ctor, "_ZN17StarfishMediaAPIsC1EPKc");
+    g_api.ctor = reinterpret_cast<decltype(g_api.ctor)>(dlsym(h, "_ZN17StarfishMediaAPIsC1EPKc"));
+    if (g_api.ctor == nullptr) g_api.ctor = reinterpret_cast<decltype(g_api.ctor)>(dlsym(h, "_ZN17StarfishMediaAPIsC1Ev"));
+    bool ok = g_api.ctor != nullptr;
+    if (!ok) g_api.why = "missing StarfishMediaAPIs constructor (C1EPKc, C1Ev)";
     ok = sym(h, g_api.dtor, "_ZN17StarfishMediaAPIsD1Ev") && ok;
-    ok = sym(h, g_api.load, "_ZN17StarfishMediaAPIs4LoadEPKcPFvixS1_PvES2_") && ok;
+    g_api.load = reinterpret_cast<decltype(g_api.load)>(dlsym(h, "_ZN17StarfishMediaAPIs4LoadEPKcPFvixS1_PvES2_"));
+    if (g_api.load == nullptr) {
+        g_api.load_no_ctx = reinterpret_cast<decltype(g_api.load_no_ctx)>(dlsym(h, "_ZN17StarfishMediaAPIs4LoadEPKcPFvixS1_E"));
+        if (g_api.load_no_ctx == nullptr) {
+            ok = false;
+            if (g_api.why.empty()) g_api.why = "missing StarfishMediaAPIs::Load";
+        }
+    }
     // Both Feed names are looked up, never linked: a strong reference to the cxx11 one killed the
     // process at the first Feed on 3.4.0 (PlxNative).
     g_api.feed = reinterpret_cast<decltype(g_api.feed)>(dlsym(h, "_ZN17StarfishMediaAPIs4FeedB5cxx11EPKc"));
@@ -128,7 +143,8 @@ const Api &api() {
     ok = sym(h, g_api.pause, "_ZN17StarfishMediaAPIs5PauseEv") && ok;
     ok = sym(h, g_api.unload, "_ZN17StarfishMediaAPIs6UnloadEv") && ok;
     ok = sym(h, g_api.push_eos, "_ZN17StarfishMediaAPIs7pushEOSEv") && ok;
-    ok = sym(h, g_api.notify_foreground, "_ZN17StarfishMediaAPIs16notifyForegroundEv") && ok;
+    // Optional: not known to exist on webOS 1 and 2.
+    g_api.notify_foreground = reinterpret_cast<decltype(g_api.notify_foreground)>(dlsym(h, "_ZN17StarfishMediaAPIs16notifyForegroundEv"));
     g_api.seek = reinterpret_cast<decltype(g_api.seek)>(dlsym(h, "_ZN17StarfishMediaAPIs4SeekEPKc"));
     g_api.max_video_resolution = reinterpret_cast<decltype(g_api.max_video_resolution)>(dlsym(
         h, "_ZN3smp4util21getMaxVideoResolutionENSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEPiS7_S7_"));
@@ -256,6 +272,21 @@ void event_trampoline(int type, long long num, const char *str, void *ctx) {
     }
     const auto it = g_registry.find(epoch);
     if (it != g_registry.end()) it->second->on_event(type, num, str);
+}
+
+// The context-less Load (webOS 1 and 2): one stream at a time, so its events go to the latest load.
+std::atomic<unsigned> g_no_ctx_epoch{0};
+std::atomic<uint64_t> g_no_ctx_seen{0};  // raw types already logged (bit per type below 64)
+void event_trampoline_no_ctx(int type, long long num, const char *str) {
+    if (type >= 0 && type < 64 && (g_no_ctx_seen.fetch_or(uint64_t{1} << type) & (uint64_t{1} << type)) == 0) {
+        WNK_LOGI(kCat, "event %d first seen (context-less Load) num %lld %.120s", type, num, str != nullptr ? str : "");
+    }
+    // Mapped to webOS 3's numbers. From ERROR (18) on they run one lower (unloadCompleted 22,
+    // endOfStream 27, as the MIT react-native-webos direct player found on webOS 1 and 2; webOS 2's
+    // Playing came as 25 where webOS 3's is 26), but loadCompleted one higher: 36 where webOS 3 sends 35
+    // [VM: Beanjar 2.2.3 and 3.4.3, 2026-12-11].
+    const int as_webos3 = type >= 36 ? type - 1 : type > 18 ? type + 1 : type;
+    event_trampoline(as_webos3, num, str, reinterpret_cast<void *>(static_cast<uintptr_t>(g_no_ctx_epoch.load())));
 }
 
 // Waits for every Unload still in flight, each until its own deadline. False with *error naming the
@@ -848,9 +879,15 @@ bool StarfishBackend::load(const StreamFormat &format, std::string *error) {
     loading_object_ = object;
     // uid NULL: the pipeline registers on the pre-authorised media namespace (PlxNative).
     api().ctor(object, nullptr);
-    api().notify_foreground(object);
+    if (api().notify_foreground != nullptr) api().notify_foreground(object);
     const auto t = std::chrono::steady_clock::now();
-    const int ok = api().load(object, payload.c_str(), &event_trampoline, reinterpret_cast<void *>(static_cast<uintptr_t>(epoch)));
+    int ok;
+    if (api().load != nullptr) {
+        ok = api().load(object, payload.c_str(), &event_trampoline, reinterpret_cast<void *>(static_cast<uintptr_t>(epoch)));
+    } else {
+        g_no_ctx_epoch = epoch;
+        ok = api().load_no_ctx(object, payload.c_str(), &event_trampoline_no_ctx);
+    }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
     WNK_LOGI(kCat, "Load -> %d (%.1f ms)", ok, ms);
     if ((ok & 0xFF) == 0) {

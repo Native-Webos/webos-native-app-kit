@@ -22,6 +22,10 @@ if (WNK_WEBOS)
     # -tno-glibc-polyfill: the NDK gcc otherwise links libglibc_polyfills.a (a getauxval shim whose
     # licence is unknown) whenever something references getauxval.
     add_link_options(-static-libstdc++ -static-libgcc -Wl,--build-id=sha1 -Wl,--as-needed -tno-glibc-polyfill)
+    # A newer NDK gcc (16) lists gcc_s_asneeded among C's implicit libraries, and CMake adds those when
+    # C objects link into a C++ program: the shared libgcc then came before the static one, and
+    # libgcc_s.so.1 entered DT_NEEDED (tools/check-package.py rejects it).
+    list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES gcc_s gcc_s_asneeded)
     # Build paths never reach the binaries, so the same source gives the same packages in any build
     # directory or checkout location (tools/release.sh --check-reproducible).
     get_filename_component(_wnk_flags_kit "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)

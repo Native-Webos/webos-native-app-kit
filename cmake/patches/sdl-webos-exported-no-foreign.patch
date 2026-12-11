@@ -1,0 +1,16 @@
+diff --git a/src/video/wayland/SDL_waylandwebos_foreign.c b/src/video/wayland/SDL_waylandwebos_foreign.c
+--- a/src/video/wayland/SDL_waylandwebos_foreign.c
++++ b/src/video/wayland/SDL_waylandwebos_foreign.c
+@@ -48,6 +48,12 @@
+         SDL_SetError("Failed creating exported window: No video driver data for video device");
+         return NULL;
+     }
++    /* webos-native-app-kit addition: the table exists only where the compositor offers wl_webos_foreign,
++     * and webOS 1's does not: creating a window there dereferenced NULL and killed the app. */
++    if (data->webos_foreign == NULL || data->webos_foreign_table == NULL) {
++        SDL_SetError("Failed creating exported window: the compositor has no wl_webos_foreign");
++        return NULL;
++    }
+     if ((window = SDL_GL_GetCurrentWindow()) == NULL) {
+         window = _this->windows;
+         while (window != NULL) {

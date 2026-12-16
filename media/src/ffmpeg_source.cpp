@@ -208,6 +208,7 @@ struct FfmpegSource::Impl {
     std::vector<uint8_t> av1_config;  // AV1: the av1C record, for keyframes without a sequence header
     int64_t hdr10plus_stripped = 0;   // HEVC access units that lost an HDR10+ message
     bool dovi_in_band = false;        // the stream has Dolby Vision RPUs
+    bool dovi_drop = false;           // its RPUs do not fit the base layer: removed
     bool dovi_p7 = false;             // Dolby Vision Profile 7 fed as 8.1 (wnk/media/dovi.hpp)
     DoviStats dovi;
     bool dovi_logged_first = false;
@@ -891,6 +892,7 @@ struct FfmpegSource::Impl {
         if (video_codec == CodecId::Hevc && hevc_strip_hdr10plus(&v.data, dovi_in_band) && hdr10plus_stripped++ == 0) {
             WNK_LOGI(kCat, "removing HDR10+ metadata from the HEVC stream (webOS decoders stall on it)");
         }
+        if (dovi_drop) hevc_dovi_p7_to_p81(&v.data, RpuRewrite(), &dovi);
         if (dovi_p7) {
             hevc_dovi_p7_to_p81(&v.data, dovi_available() ? RpuRewrite(&dovi_rpu_to_p81) : RpuRewrite(), &dovi);
             if (!dovi_logged_first) {
@@ -1144,7 +1146,7 @@ bool FfmpegSource::select(int video_track, int audio_track, const BackendCaps &c
         }
         out->video = VideoFormat{t->codec, t->width, t->height, t->frame_rate};
         out->video->colour = colour_of(par);
-        m.dovi_p7 = m.dovi_in_band = false;
+        m.dovi_p7 = m.dovi_in_band = m.dovi_drop = false;
         // Dolby Vision configuration record (MP4 dvcC/dvvC, Matroska block addition mapping).
         if (const AVPacketSideData *sd = av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data,
                                                                  AV_PKT_DATA_DOVI_CONF)) {
@@ -1180,8 +1182,16 @@ bool FfmpegSource::select(int video_track, int audio_track, const BackendCaps &c
                          dv->dv_level, found, depth, par->profile, par->level, c.transfer, c.matrix, c.primaries,
                          c.full_range ? "full" : "limited", units.c_str());
                 if ((found == 5 && said == 8) || (found == 8 && said == 5)) out->video->dolby_vision_profile = found;
-                // No RPU, or 8 bit (Dolby Vision is 10): nothing to apply, so the base layer as it is.
-                if ((found == -1 && said == 8) || (depth > 0 && depth < 10)) out->video->dolby_vision_profile = -1;
+                // No RPU, 8 bit (Dolby Vision is 10), or an "8.1" whose base layer says it is not HDR10 but SDR or
+                // HLG (seen: BT.709, the whole film green and pink): the base layer as it is, without its RPUs.
+                const bool not_hdr10 = out->video->dolby_vision_profile == 8 && dv->dv_bl_signal_compatibility_id == 1 &&
+                                       c.transfer != AVCOL_TRC_UNSPECIFIED && c.transfer != AVCOL_TRC_SMPTE2084;
+                if ((found == -1 && said == 8) || (depth > 0 && depth < 10) || not_hdr10) {
+                    out->video->dolby_vision_profile = -1;
+                    m.dovi_drop = true;
+                    WNK_LOGW(kCat, "Dolby Vision not declared: %s; playing the base layer",
+                             not_hdr10 ? "its HDR10 base layer is not HDR10" : found == -1 ? "no RPU in the stream" : "8-bit base layer");
+                }
             }
             if (m.options.dolby_vision_as_hdr10 && out->video->dolby_vision_profile == 8 && (m.dovi_p7 || dv->dv_bl_signal_compatibility_id == 1)) {
                 out->video->dolby_vision_profile = -1;

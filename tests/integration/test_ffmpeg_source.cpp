@@ -977,10 +977,10 @@ Bytes file_bytes(const std::string &path) {
 
 // A 1 s HEVC MP4 whose header claims Dolby Vision 8.1 and whose frames each end in `rpu` (empty: none).
 // The header's dvcC box is put in by hand: the ffmpeg CLI writes none for a plain copy.
-bool make_dovi(const std::string &name, const std::string &pix, const Bytes &rpu) {
+bool make_dovi(const std::string &name, const std::string &pix, const Bytes &rpu, const std::string &colour) {
     const std::string raw = dir() + "/" + name + ".hevc", with = dir() + "/" + name + ".rpu.hevc", out = dir() + "/" + name + ".mp4";
     if (std::system(("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=320x240:rate=25:duration=1 -c:v libx265 "
-                     "-x265-params log-level=error:aud=1 -pix_fmt " + pix + " '" + raw + "'").c_str()) != 0) return false;
+                     "-x265-params log-level=error:aud=1" + colour + " -pix_fmt " + pix + " '" + raw + "'").c_str()) != 0) return false;
     const Bytes in = file_bytes(raw);
     Bytes es;
     for (size_t i = 0; i < in.size(); ++i) {
@@ -1018,10 +1018,13 @@ TEST("ffmpeg source: Dolby Vision is declared as the stream's RPU says, and no f
         Bytes rpu;
         bool as_hdr10;
         int profile;
+        std::string colour = ":transfer=smpte2084:colorprim=bt2020:colormatrix=bt2020nc";
     };
     for (const Case &c : {Case{"dv8", "yuv420p10le", p8, false, 8}, Case{"dv8h", "yuv420p10le", p8, true, -1}, Case{"dv5", "yuv420p10le", p5, false, 5},
-                          Case{"dv5h", "yuv420p10le", p5, true, 5}, Case{"dv0", "yuv420p10le", {}, false, -1}, Case{"dv8bit", "yuv420p", p8, false, -1}}) {
-        if (!make_dovi(c.name, c.pix, c.rpu)) {
+                          Case{"dv5h", "yuv420p10le", p5, true, 5}, Case{"dv0", "yuv420p10le", {}, false, -1}, Case{"dv8bit", "yuv420p", p8, false, -1},
+                          Case{"dv8sdr", "yuv420p10le", p8, false, -1, ":transfer=bt709:colorprim=bt709:colormatrix=bt709"},
+                          Case{"dv8unstated", "yuv420p10le", p8, false, 8, ""}}) {
+        if (!make_dovi(c.name, c.pix, c.rpu, c.colour)) {
             std::printf("  (no libx265: skipped)\n");
             return;
         }
@@ -1037,7 +1040,13 @@ TEST("ffmpeg source: Dolby Vision is declared as the stream's RPU says, and no f
         CHECK_EQ(f.video->dolby_vision_profile, c.profile);
         int frames = 0;
         Packet p;
-        while (s.read(&p, &err) == MediaSource::Read::Packet) frames++;
+        while (s.read(&p, &err) == MediaSource::Read::Packet) {
+            frames++;
+            const auto types = nal_types(p.data, true);
+            const bool rpu = std::find(types.begin(), types.end(), 62) != types.end();
+            if (std::string(c.name) == "dv8sdr") CHECK(!rpu);
+            if (std::string(c.name) == "dv8") CHECK(rpu);
+        }
         CHECK_EQ(frames, 25);
     }
 }

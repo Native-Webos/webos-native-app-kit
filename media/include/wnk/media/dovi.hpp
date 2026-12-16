@@ -24,6 +24,12 @@ namespace wnk::media {
 // and a base layer cross-compatible with HDR10 (bl_signal_compatibility_id 6).
 bool dovi_converts_to_p81(int profile, bool el_present, int bl_compatibility_id);
 
+// What an access unit's own RPU says it is, whatever the container's configuration record claims (files
+// re-tagged on the way exist): 5 (a base layer only Dolby Vision can show), 8 (or the RPU of a 7), 0 for
+// an RPU of another shape, -1 without an RPU. `length_size`: bytes of the length before each NAL unit
+// (1-4), or 0 for Annex B.
+int hevc_dovi_profile(const uint8_t *data, size_t size, int length_size);
+
 // Whether this build has libdovi.
 bool dovi_available();
 

@@ -138,3 +138,27 @@ TEST("dovi: libdovi refuses a damaged RPU with a reason") {
     CHECK(!dovi_rpu_to_p81(junk.data(), junk.size(), &out, &err));
     CHECK(!err.empty());
 }
+
+TEST("dovi: the RPU itself tells Profile 5 from 8, with start codes or lengths") {
+    const auto slice = nal(1, 0, {9, 9, 9});
+    const auto p5 = nal(62, 0, {0x19, 0x08, 0x09, 0x00, 0x40, 0x61});
+    const auto p8 = nal(62, 0, {0x19, 0x08, 0x09, 0x08, 0x40, 0x61});
+    for (const auto &[rpu, want] : {std::pair{p5, 5}, std::pair{p8, 8}}) {
+        const auto unit = au({slice, rpu});
+        CHECK_EQ(hevc_dovi_profile(unit.data(), unit.size(), 0), want);
+        std::vector<uint8_t> sized;
+        for (const auto &n : {slice, rpu}) {
+            sized.insert(sized.end(), {0, 0, 0, static_cast<uint8_t>(n.size())});
+            sized.insert(sized.end(), n.begin(), n.end());
+        }
+        CHECK_EQ(hevc_dovi_profile(sized.data(), sized.size(), 4), want);
+        sized[3] = 200;  // a length past the end
+        CHECK_EQ(hevc_dovi_profile(sized.data(), sized.size(), 4), -1);
+    }
+    const auto none = au({slice});
+    CHECK_EQ(hevc_dovi_profile(none.data(), none.size(), 0), -1);
+    CHECK_EQ(hevc_dovi_profile(nullptr, 0, 4), -1);
+    const auto real = rpu_nal(fixture("mel_to_81.bin"));  // dovi_tool's own
+    const auto unit = au({slice, real});
+    CHECK_EQ(hevc_dovi_profile(unit.data(), unit.size(), 0), 8);
+}

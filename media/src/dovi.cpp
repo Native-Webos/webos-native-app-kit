@@ -29,7 +29,40 @@ void append_nal(std::vector<uint8_t> *out, const uint8_t *nal, size_t size) {
     out->insert(out->end(), nal, nal + size);
 }
 
+// Reads the RPU data header (ETSI TS 103 572) as far as the profile: 5 and 8 are told apart by
+// vdr_rpu_profile (0 and 1), as libdovi's get_dovi_profile does.
+int rpu_profile(const uint8_t *nal, size_t size) {
+    // 2 bytes of NAL header, rpu_nal_prefix 0x19, then rpu_type (6 bits), rpu_format (11), vdr_rpu_profile (4).
+    if (size < 6 || nal[2] != 0x19) return 0;
+    const uint32_t bits = static_cast<uint32_t>(nal[3]) << 16 | static_cast<uint32_t>(nal[4]) << 8 | nal[5];
+    if (bits >> 18 != 2) return 0;
+    const uint32_t profile = (bits >> 3) & 15;
+    return profile == 0 ? 5 : profile == 1 ? 8 : 0;
+}
+
 }  // namespace
+
+int hevc_dovi_profile(const uint8_t *data, size_t size, int length_size) {
+    auto is_rpu = [](const uint8_t *nal, size_t n) { return n > 2 && ((nal[0] >> 1) & 0x3F) == kHevcUnspec62; };
+    if (length_size > 0) {
+        const size_t head = static_cast<size_t>(length_size);
+        for (size_t at = 0; size - at > head;) {
+            size_t n = 0;
+            for (size_t i = 0; i < head; ++i) n = n << 8 | data[at + i];
+            at += head;
+            if (n > size - at) break;
+            if (is_rpu(data + at, n)) return rpu_profile(data + at, n);
+            at += n;
+        }
+        return -1;
+    }
+    for (size_t sc = next_start_code(data, size, 0); sc < size;) {
+        const size_t nal = sc + 3;
+        sc = next_start_code(data, size, nal);
+        if (is_rpu(data + nal, sc - nal)) return rpu_profile(data + nal, sc - nal);
+    }
+    return -1;
+}
 
 bool dovi_converts_to_p81(int profile, bool el_present, int bl_compatibility_id) {
     return profile == 7 && el_present && bl_compatibility_id == 6;

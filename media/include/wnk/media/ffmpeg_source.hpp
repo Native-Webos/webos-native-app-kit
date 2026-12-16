@@ -38,6 +38,9 @@ namespace wnk::media {
 struct FfmpegSourceOptions {
     std::shared_ptr<net::HttpTransport> http;  // for http(s) URIs; without it they fail to open
     net::HttpStreamOptions http_stream;
+    // Dolby Vision whose base layer is HDR10 (Profile 8.1, 7) is not declared, so it plays as HDR10.
+    // Profile 5 is still declared: nothing else shows its colours.
+    bool dolby_vision_as_hdr10 = false;
     bool ac3_encode = true;  // offer AudioPath::Ac3 (TrackInfo::ac3_encodable)
     // ClearKey content keys for Common Encryption in MP4 (wnk/media/clearkey.hpp): the demuxer
     // decrypts each sample with them. Encrypted samples without a matching key fail the read.

@@ -789,6 +789,23 @@ struct FfmpegSource::Impl {
         }
     }
 
+    // The Dolby Vision profile in the next video packet (hevc_dovi_profile; -2 when none came). What is
+    // demuxed on the way waits in `replay` for read().
+    int peek_dovi_profile(bool length_prefixed) {
+        const AVCodecParameters *par = fmt->streams[video]->codecpar;
+        const int length_size = length_prefixed && par->extradata_size > 21 ? (par->extradata[21] & 3) + 1 : 0;
+        for (int n = 0; n < 2000; ++n) {
+            AVPacket *p = av_packet_alloc();
+            if (p == nullptr || av_read_frame(fmt, p) < 0) {
+                av_packet_free(&p);
+                return -2;  // read() will meet the error again
+            }
+            replay.push_back(p);
+            if (p->stream_index == video) return hevc_dovi_profile(p->data, static_cast<size_t>(p->size), length_size);
+        }
+        return -2;
+    }
+
     enum class Scan { Found, NotFound, NoVideo };
 
     // After a seek: demuxes forward to the target `limit` (video stream time base) and keeps, for
@@ -1143,6 +1160,19 @@ bool FfmpegSource::select(int video_track, int audio_track, const BackendCaps &c
                 out->video->dolby_vision_profile = dv->dv_profile;
             } else if (m.dovi_p7 && dovi_available()) {
                 out->video->dolby_vision_profile = 8;  // what is fed: 8.1, single layer
+            }
+            if (out->video->dolby_vision_profile >= 0 && !m.dovi_p7) {
+                // The record may be wrong; a wrong declaration shows as green or purple pictures.
+                const int said = out->video->dolby_vision_profile, found = m.peek_dovi_profile(length_prefixed);
+                const VideoColour &c = out->video->colour;
+                WNK_LOGI(kCat, "Dolby Vision: record says %d.%d, the stream's RPU %d; transfer %d matrix %d primaries %d %s range",
+                         said, dv->dv_bl_signal_compatibility_id, found, c.transfer, c.matrix, c.primaries, c.full_range ? "full" : "limited");
+                if ((found == 5 && said == 8) || (found == 8 && said == 5)) out->video->dolby_vision_profile = found;
+                if (found == -1 && said == 8) out->video->dolby_vision_profile = -1;  // nothing to apply: its base layer
+            }
+            if (m.options.dolby_vision_as_hdr10 && out->video->dolby_vision_profile == 8 && (m.dovi_p7 || dv->dv_bl_signal_compatibility_id == 1)) {
+                out->video->dolby_vision_profile = -1;
+                WNK_LOGI(kCat, "Dolby Vision not declared: playing the HDR10 base layer");
             }
             WNK_LOGI(kCat, "Dolby Vision profile %d, compatibility %d%s", dv->dv_profile, dv->dv_bl_signal_compatibility_id,
                      !m.dovi_p7 ? (dv->el_present_flag != 0 ? ", enhancement layer (base layer only)" : "")

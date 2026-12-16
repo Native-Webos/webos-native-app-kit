@@ -207,6 +207,7 @@ struct FfmpegSource::Impl {
     CodecId video_codec = CodecId::Unknown;
     std::vector<uint8_t> av1_config;  // AV1: the av1C record, for keyframes without a sequence header
     int64_t hdr10plus_stripped = 0;   // HEVC access units that lost an HDR10+ message
+    bool dovi_in_band = false;        // the stream has Dolby Vision RPUs
     bool dovi_p7 = false;             // Dolby Vision Profile 7 fed as 8.1 (wnk/media/dovi.hpp)
     DoviStats dovi;
     bool dovi_logged_first = false;
@@ -789,21 +790,18 @@ struct FfmpegSource::Impl {
         }
     }
 
-    // The Dolby Vision profile in the next video packet (hevc_dovi_profile; -2 when none came). What is
-    // demuxed on the way waits in `replay` for read().
-    int peek_dovi_profile(bool length_prefixed) {
-        const AVCodecParameters *par = fmt->streams[video]->codecpar;
-        const int length_size = length_prefixed && par->extradata_size > 21 ? (par->extradata[21] & 3) + 1 : 0;
+    // The next video packet, or null. What is demuxed on the way, it included, waits in `replay` for read().
+    const AVPacket *peek_video() {
         for (int n = 0; n < 2000; ++n) {
             AVPacket *p = av_packet_alloc();
             if (p == nullptr || av_read_frame(fmt, p) < 0) {
                 av_packet_free(&p);
-                return -2;  // read() will meet the error again
+                return nullptr;  // read() will meet the error again
             }
             replay.push_back(p);
-            if (p->stream_index == video) return hevc_dovi_profile(p->data, static_cast<size_t>(p->size), length_size);
+            if (p->stream_index == video) return p;
         }
-        return -2;
+        return nullptr;
     }
 
     enum class Scan { Found, NotFound, NoVideo };
@@ -890,7 +888,7 @@ struct FfmpegSource::Impl {
         } else {
             v.data.assign(p->data, p->data + p->size);
         }
-        if (video_codec == CodecId::Hevc && hevc_strip_hdr10plus(&v.data) && hdr10plus_stripped++ == 0) {
+        if (video_codec == CodecId::Hevc && hevc_strip_hdr10plus(&v.data, dovi_in_band) && hdr10plus_stripped++ == 0) {
             WNK_LOGI(kCat, "removing HDR10+ metadata from the HEVC stream (webOS decoders stall on it)");
         }
         if (dovi_p7) {
@@ -1146,11 +1144,12 @@ bool FfmpegSource::select(int video_track, int audio_track, const BackendCaps &c
         }
         out->video = VideoFormat{t->codec, t->width, t->height, t->frame_rate};
         out->video->colour = colour_of(par);
-        m.dovi_p7 = false;
+        m.dovi_p7 = m.dovi_in_band = false;
         // Dolby Vision configuration record (MP4 dvcC/dvvC, Matroska block addition mapping).
         if (const AVPacketSideData *sd = av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data,
                                                                  AV_PKT_DATA_DOVI_CONF)) {
             const auto *dv = reinterpret_cast<const AVDOVIDecoderConfigurationRecord *>(sd->data);
+            m.dovi_in_band = dv->rpu_present_flag != 0;
             m.dovi_p7 = t->codec == CodecId::Hevc && dv->rpu_present_flag != 0 &&
                         dovi_converts_to_p81(dv->dv_profile, dv->el_present_flag != 0, dv->dv_bl_signal_compatibility_id);
             m.dovi = DoviStats{};
@@ -1162,13 +1161,27 @@ bool FfmpegSource::select(int video_track, int audio_track, const BackendCaps &c
                 out->video->dolby_vision_profile = 8;  // what is fed: 8.1, single layer
             }
             if (out->video->dolby_vision_profile >= 0 && !m.dovi_p7) {
-                // The record may be wrong; a wrong declaration shows as green or purple pictures.
-                const int said = out->video->dolby_vision_profile, found = m.peek_dovi_profile(length_prefixed);
+                // The record may be wrong; a wrong declaration shows as green or purple pictures. Without a
+                // packet to look at (the end, an error) it stands.
+                const int said = out->video->dolby_vision_profile;
+                int found = said;
+                std::string units = "nothing read";
+                if (const AVPacket *first = m.peek_video()) {
+                    const int length_size = length_prefixed && par->extradata_size > 21 ? (par->extradata[21] & 3) + 1 : 0;
+                    const auto n = static_cast<size_t>(first->size);
+                    found = hevc_dovi_profile(first->data, n, length_size);
+                    units = hevc_describe(first->data, n, length_size);
+                }
+                // From the configuration record (hvcC's bitDepthLumaMinus8): this FFmpeg may have no HEVC decoder to ask.
+                const int depth = length_prefixed && par->extradata_size > 17 ? (par->extradata[17] & 7) + 8 : par->profile == AV_PROFILE_HEVC_MAIN ? 8 : 0;
                 const VideoColour &c = out->video->colour;
-                WNK_LOGI(kCat, "Dolby Vision: record says %d.%d, the stream's RPU %d; transfer %d matrix %d primaries %d %s range",
-                         said, dv->dv_bl_signal_compatibility_id, found, c.transfer, c.matrix, c.primaries, c.full_range ? "full" : "limited");
+                WNK_LOGI(kCat, "Dolby Vision: record says %d.%d level %d, the stream's RPU %d; %d bit, HEVC profile %d level %d, "
+                         "transfer %d matrix %d primaries %d %s range; first unit: %s", said, dv->dv_bl_signal_compatibility_id,
+                         dv->dv_level, found, depth, par->profile, par->level, c.transfer, c.matrix, c.primaries,
+                         c.full_range ? "full" : "limited", units.c_str());
                 if ((found == 5 && said == 8) || (found == 8 && said == 5)) out->video->dolby_vision_profile = found;
-                if (found == -1 && said == 8) out->video->dolby_vision_profile = -1;  // nothing to apply: its base layer
+                // No RPU, or 8 bit (Dolby Vision is 10): nothing to apply, so the base layer as it is.
+                if ((found == -1 && said == 8) || (depth > 0 && depth < 10)) out->video->dolby_vision_profile = -1;
             }
             if (m.options.dolby_vision_as_hdr10 && out->video->dolby_vision_profile == 8 && (m.dovi_p7 || dv->dv_bl_signal_compatibility_id == 1)) {
                 out->video->dolby_vision_profile = -1;

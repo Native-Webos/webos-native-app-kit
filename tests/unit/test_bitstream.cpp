@@ -66,6 +66,17 @@ TEST("hevc: access units without HDR10+, malformed SEIs and SEIs after a slice a
     CHECK(late == late_copy);
 }
 
+TEST("hevc: HDR10+ in a suffix SEI goes when the whole unit is read, and the log line names what is there") {
+    const Bytes suffix = {0, 0, 1, 0x50, 0x01}, rpu = {0, 0, 1, 0x7C, 0x01, 0x19, 0x08, 0x09};
+    Bytes au = cat({kSlice, suffix, message(4, kHdr10Plus), {0x80}, rpu});
+    CHECK_EQ(hevc_describe(au.data(), au.size(), 0), std::string("19 40[4:B5003C000104] 62"));
+    CHECK(hevc_strip_hdr10plus(&au, true));
+    CHECK(au == cat({kSlice, rpu}));
+    const Bytes sized = {0, 0, 0, 3, 0x26, 0x01, 0xAF, 0, 0, 0, 3, 0x26, 0x01, 0xAF, 0, 0, 0, 90, 0x26};
+    CHECK_EQ(hevc_describe(sized.data(), sized.size(), 4), std::string("19x2"));
+    CHECK_EQ(hevc_describe(nullptr, 0, 4), std::string());
+}
+
 namespace {
 const Bytes kTd = {0x12, 0x00};
 const Bytes kSeqHeader = {0x0A, 0x03, 0x00, 0x00, 0x00};  // OBU_SEQUENCE_HEADER, size 3

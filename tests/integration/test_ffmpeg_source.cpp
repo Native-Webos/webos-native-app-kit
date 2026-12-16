@@ -12,6 +12,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -964,4 +966,78 @@ TEST("ffmpeg source: at 1.5x the audio is stretched stereo PCM in content time, 
     REQUIRE(s.set_speed(1.0, &err));
     REQUIRE(s.select(s.info().best(TrackType::Video)->index, s.info().best(TrackType::Audio)->index, starfish_pcm_caps(), &f, &err));
     CHECK(f.audio->codec == CodecId::Aac);  // back to passing it as it is
+}
+
+namespace {
+using Bytes = std::vector<uint8_t>;
+Bytes file_bytes(const std::string &path) {
+    std::ifstream f(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(f), {}};
+}
+
+// A 1 s HEVC MP4 whose header claims Dolby Vision 8.1 and whose frames each end in `rpu` (empty: none).
+// The header's dvcC box is put in by hand: the ffmpeg CLI writes none for a plain copy.
+bool make_dovi(const std::string &name, const std::string &pix, const Bytes &rpu) {
+    const std::string raw = dir() + "/" + name + ".hevc", with = dir() + "/" + name + ".rpu.hevc", out = dir() + "/" + name + ".mp4";
+    if (std::system(("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=320x240:rate=25:duration=1 -c:v libx265 "
+                     "-x265-params log-level=error:aud=1 -pix_fmt " + pix + " '" + raw + "'").c_str()) != 0) return false;
+    const Bytes in = file_bytes(raw);
+    Bytes es;
+    for (size_t i = 0; i < in.size(); ++i) {
+        const bool aud = i + 5 < in.size() && in[i] == 0 && in[i + 1] == 0 && in[i + 2] == 0 && in[i + 3] == 1 && in[i + 4] == 0x46;
+        if (aud && i > 0) es.insert(es.end(), rpu.begin(), rpu.end());
+        es.push_back(in[i]);
+    }
+    es.insert(es.end(), rpu.begin(), rpu.end());
+    std::ofstream(with, std::ios::binary).write(reinterpret_cast<const char *>(es.data()), static_cast<std::streamsize>(es.size()));
+    if (std::system(("ffmpeg -hide_banner -loglevel error -y -r 25 -i '" + with + "' -c copy -tag:v hvc1 '" + out + "'").c_str()) != 0) return false;
+    Bytes mp4 = file_bytes(out);
+    auto find = [&mp4](const char *tag) {
+        return static_cast<size_t>(std::search(mp4.begin(), mp4.end(), tag, tag + 4) - mp4.begin());
+    };
+    auto size_at = [&mp4](size_t tag) { return static_cast<size_t>(mp4[tag - 4]) << 24 | mp4[tag - 3] << 16 | mp4[tag - 2] << 8 | mp4[tag - 1]; };
+    const size_t hvcc = find("hvcC");
+    if (hvcc >= mp4.size()) return false;
+    Bytes box = {0, 0, 0, 32, 'd', 'v', 'v', 'C', 1, 0, 8 << 1, 1 << 3 | 1 << 2 | 1, 1 << 4};  // 8.1, level 1, RPU and base layer
+    box.resize(32);
+    for (const char *tag : {"moov", "trak", "mdia", "minf", "stbl", "stsd", "hvc1"}) {  // all around it; the data comes before
+        const size_t at = find(tag), n = size_at(at) + box.size();
+        for (int i = 0; i < 4; ++i) mp4[at - 4 + static_cast<size_t>(i)] = static_cast<uint8_t>(n >> (24 - 8 * i));
+    }
+    mp4.insert(mp4.begin() + static_cast<std::ptrdiff_t>(hvcc - 4 + size_at(hvcc)), box.begin(), box.end());
+    std::ofstream(out, std::ios::binary).write(reinterpret_cast<const char *>(mp4.data()), static_cast<std::streamsize>(mp4.size()));
+    return true;
+}
+}  // namespace
+
+TEST("ffmpeg source: Dolby Vision is declared as the stream's RPU says, and no frame is lost finding out") {
+    if (!have_ffmpeg()) return;
+    const Bytes p8 = {0, 0, 0, 1, 0x7C, 0x01, 0x19, 0x08, 0x09, 0x08, 0x40, 0x61}, p5 = {0, 0, 0, 1, 0x7C, 0x01, 0x19, 0x08, 0x09, 0x00, 0x40, 0x61};
+    struct Case {
+        const char *name, *pix;
+        Bytes rpu;
+        bool as_hdr10;
+        int profile;
+    };
+    for (const Case &c : {Case{"dv8", "yuv420p10le", p8, false, 8}, Case{"dv8h", "yuv420p10le", p8, true, -1}, Case{"dv5", "yuv420p10le", p5, false, 5},
+                          Case{"dv5h", "yuv420p10le", p5, true, 5}, Case{"dv0", "yuv420p10le", {}, false, -1}, Case{"dv8bit", "yuv420p", p8, false, -1}}) {
+        if (!make_dovi(c.name, c.pix, c.rpu)) {
+            std::printf("  (no libx265: skipped)\n");
+            return;
+        }
+        FfmpegSourceOptions o;
+        o.dolby_vision_as_hdr10 = c.as_hdr10;
+        FfmpegSource s(std::move(o));
+        std::string err;
+        REQUIRE(s.open(dir() + "/" + c.name + ".mp4", &err));
+        StreamFormat f;
+        REQUIRE(s.select(s.info().best(TrackType::Video)->index, -1, ndl_like_caps(), &f, &err));
+        REQUIRE(f.video.has_value());
+        std::printf("  %s: %d\n", c.name, f.video->dolby_vision_profile);
+        CHECK_EQ(f.video->dolby_vision_profile, c.profile);
+        int frames = 0;
+        Packet p;
+        while (s.read(&p, &err) == MediaSource::Read::Packet) frames++;
+        CHECK_EQ(frames, 25);
+    }
 }

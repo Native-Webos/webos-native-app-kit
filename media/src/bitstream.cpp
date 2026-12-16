@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "wnk/media/bitstream.hpp"
 
+#include <algorithm>
+#include <cstdio>
+
 namespace wnk::media {
 namespace {
 
-constexpr int kHevcPrefixSei = 39;
+constexpr int kHevcPrefixSei = 39, kHevcSuffixSei = 40;
 constexpr int kHevcFirstNonVcl = 32;  // NAL unit types below this are slices
 
 // Start of the next Annex-B start code (00 00 01) at or after `from`, or `size`.
@@ -125,7 +128,69 @@ bool each_obu(const uint8_t *d, size_t n, Fn fn) {
 
 }  // namespace
 
-bool hevc_strip_hdr10plus(std::vector<uint8_t> *au) {
+std::string hevc_describe(const uint8_t *data, size_t size, int length_size) {
+    std::string out, last;
+    int repeats = 0;
+    auto flush = [&] {
+        if (repeats == 0) return;
+        out += (out.empty() ? "" : " ") + last + (repeats > 1 ? "x" + std::to_string(repeats) : "");
+        repeats = 0;
+    };
+    auto add = [&](const uint8_t *nal, size_t n) {
+        if (n < 2) return;
+        const int type = (nal[0] >> 1) & 0x3F, layer = ((nal[0] & 1) << 5) | (nal[1] >> 3);
+        std::string s = std::to_string(type) + (layer > 0 ? "L" + std::to_string(layer) : "");
+        if (type == kHevcPrefixSei || type == kHevcSuffixSei) {
+            const auto rbsp = unescape(nal + 2, n - 2);
+            std::string messages;
+            for (size_t i = 0; i + 2 < rbsp.size();) {
+                size_t kind = 0, len = 0;
+                while (i < rbsp.size() && rbsp[i] == 0xFF) kind += rbsp[i++];
+                if (i < rbsp.size()) kind += rbsp[i++];
+                while (i < rbsp.size() && rbsp[i] == 0xFF) len += rbsp[i++];
+                if (i < rbsp.size()) len += rbsp[i++];
+                if (len > rbsp.size() - i) break;
+                messages += (messages.empty() ? "" : " ") + std::to_string(kind);
+                if (kind == 4) {
+                    messages += ":";
+                    for (size_t k = 0; k < std::min<size_t>(len, 6); ++k) {
+                        char hex[3];
+                        std::snprintf(hex, sizeof hex, "%02X", rbsp[i + k]);
+                        messages += hex;
+                    }
+                }
+                i += len;
+            }
+            s += "[" + messages + "]";
+        }
+        if (s != last) flush();
+        last = s;
+        ++repeats;
+    };
+    if (length_size > 0) {
+        const size_t head = static_cast<size_t>(length_size);
+        for (size_t at = 0; at + head < size;) {
+            size_t n = 0;
+            for (size_t i = 0; i < head; ++i) n = n << 8 | data[at + i];
+            at += head;
+            if (n > size - at) break;
+            add(data + at, n);
+            at += n;
+        }
+    } else {
+        for (size_t sc = next_start_code(data, size, 0); sc < size;) {
+            const size_t nal = sc + 3;
+            sc = next_start_code(data, size, nal);
+            size_t end = sc;
+            while (end > nal && data[end - 1] == 0) --end;
+            add(data + nal, end - nal);
+        }
+    }
+    flush();
+    return out;
+}
+
+bool hevc_strip_hdr10plus(std::vector<uint8_t> *au, bool suffix) {
     const uint8_t *d = au->data();
     const size_t size = au->size();
     std::vector<uint8_t> out;
@@ -143,8 +208,8 @@ bool hevc_strip_hdr10plus(std::vector<uint8_t> *au) {
             continue;
         }
         const int type = (d[nal] >> 1) & 0x3F;
-        if (type < kHevcFirstNonVcl) break;  // prefix SEIs precede the first slice
-        if (type == kHevcPrefixSei) {
+        if (type < kHevcFirstNonVcl && !suffix) break;  // prefix SEIs precede the first slice
+        if (type == kHevcPrefixSei || (suffix && type == kHevcSuffixSei)) {
             std::vector<uint8_t> kept;
             const Sei r = strip_sei(unescape(d + nal + 2, nal_end - nal - 2), &kept);
             if (r != Sei::Unchanged) {

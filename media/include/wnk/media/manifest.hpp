@@ -12,7 +12,7 @@
 //                           MPD → Period → AdaptationSet → Representation; SegmentTemplate and
 //                           SegmentBase attributes are inherited the same way. Every Period of a
 //                           static MPD is read, later ones as continuations (Rendition::next_period);
-//                           a dynamic MPD's first Period only. ContentProtection marks a rendition
+//                           a dynamic MPD's Periods once listed. ContentProtection marks a rendition
 //                           encrypted.
 //   HLS (RFC 8216)          master playlists (EXT-X-STREAM-INF variants, EXT-X-MEDIA audio and
 //                           subtitle renditions) and media playlists (EXTINF, EXT-X-BYTERANGE,
@@ -54,6 +54,14 @@ struct HlsKey {
     std::string key_format;  // KEYFORMAT, "identity" when absent
 };
 
+// A Period of a live MPD as its segments need it (join_periods): initialisation segment and timeline.
+struct MediaSegment;
+struct PeriodPart {
+    int64_t start_us = 0;                      // Period@start: what tells one Period from another
+    int64_t time_origin_us = kNoTime;          // Rendition::time_origin_us in this Period
+    std::shared_ptr<const MediaSegment> init;  // null: none
+};
+
 struct MediaSegment {
     std::string url;
     ByteRange range;
@@ -62,6 +70,7 @@ struct MediaSegment {
     bool discontinuity = false;  // HLS: timestamps may restart here
     int64_t number = -1;         // HLS media sequence number, DASH $Number$ (or position in the list)
     std::shared_ptr<const HlsKey> key;  // HLS: how this segment is encrypted; null when clear
+    std::shared_ptr<const PeriodPart> part;  // live DASH: the Period it belongs to; null otherwise
 };
 
 struct Rendition {
@@ -143,6 +152,15 @@ struct Presentation {
     };
     std::vector<ImagePlaylist> image_playlists;
 };
+
+// The rendition of renditions[from..] that continues `a`: the same AdaptationSet and Representation
+// ids, else the same type, language and codec at the closest bandwidth; -1 if none.
+int continuation_of(const std::vector<Rendition> &renditions, size_t from, const Rendition &a);
+
+// Live: folds the later Periods into the renditions of the first, whose lists then run through all of
+// them (each segment names its Period in MediaSegment::part). A live window slides over its Periods,
+// so a fixed chain of renditions (next_period) would not survive the next MPD.
+void join_periods(Presentation *p);
 
 // "2026-10-12T08:30:00Z", "...00.250+02:00" → microseconds since the Unix epoch; false if malformed.
 bool parse_iso_datetime(const std::string &s, int64_t *epoch_us);

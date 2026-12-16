@@ -436,7 +436,7 @@ TEST("sidx: version 0 and 1 boxes give byte ranges and times; hierarchical ones 
     }
 }
 
-TEST("dash: several Periods of a static MPD continue each other; a dynamic MPD keeps the first") {
+TEST("dash: several Periods of a static MPD continue each other; those of a dynamic MPD once they start") {
     const char *mpd = R"(<MPD type="static" mediaPresentationDuration="PT20S">
       <Period id="main" duration="PT12S">
         <AdaptationSet id="v" contentType="video"><SegmentTemplate media="v1-$Number$" duration="4" startNumber="1"/>
@@ -482,7 +482,23 @@ TEST("dash: several Periods of a static MPD continue each other; a dynamic MPD k
     live.replace(live.find("static"), 6, "dynamic");
     live.replace(live.find(" mediaPresentationDuration=\"PT20S\""), 34, " availabilityStartTime=\"2026-01-01T00:00:00Z\"");
     REQUIRE(parse_mpd(live, "https://h/m.mpd", &p, &err, 1767225600000000 + 10000000));
-    CHECK_EQ(p.renditions.size(), size_t{3});
+    REQUIRE(p.renditions.size() == 6);
+    CHECK_EQ(p.renditions[0].segments.size(), size_t{2});  // 10 s in: 0-8 s, and nothing of the credits
+    CHECK(p.renditions[3].segments.empty());
+    REQUIRE(parse_mpd(live, "https://h/m.mpd", &p, &err, 1767225600000000 + 17000000));
+    join_periods(&p);
+    REQUIRE(p.renditions.size() == 3);
+    const auto &joined = p.renditions[0].segments;
+    CHECK_EQ(p.renditions[0].next_period, -1);
+    REQUIRE(joined.size() == 4);  // the first Period stops at its end, not at the clock
+    CHECK_EQ(joined[2].url, std::string("https://h/v1-3"));
+    CHECK_EQ(joined[3].url, std::string("https://h/v2-1"));
+    CHECK_EQ(joined[3].start_us, int64_t{12000000});
+    CHECK_EQ(joined[3].number, joined[2].number + 1);  // numbered on, whatever the Period says
+    REQUIRE(joined[2].part && joined[3].part);
+    CHECK_EQ(joined[2].part->start_us, int64_t{0});
+    CHECK_EQ(joined[3].part->start_us, int64_t{12000000});
+    CHECK_EQ(joined[3].part->time_origin_us, int64_t{100000000 - 12000000});
 }
 
 TEST("dash: a later Period's audio is matched by language; a type it lacks ends the chain") {

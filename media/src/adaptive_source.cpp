@@ -362,6 +362,28 @@ struct AdaptiveSource::Impl {
     std::vector<AudioChoice> audio_choices;  // track index 1 + i
     int video = -1;                          // chosen video rendition (written under pres_mutex while live)
 
+    // Live DASH: a reader stays within one Period, whose initialisation segment it starts with. Once
+    // the list goes on in another one (`next`), the reader gets no more and the lane reopens there.
+    struct Span {
+        std::shared_ptr<const PeriodPart> part, next;
+    };
+    static bool same_part(const std::shared_ptr<const PeriodPart> &a, const std::shared_ptr<const PeriodPart> &b) {
+        return a == b || (a && b && a->start_us == b->start_us);
+    }
+    // First segment from `first` on outside `part`, or the list's size.
+    static size_t part_end(const Rendition &r, size_t first, const std::shared_ptr<const PeriodPart> &part) {
+        while (first < r.segments.size() && same_part(r.segments[first].part, part)) ++first;
+        return first;
+    }
+    static Span span_of(const Rendition &r, size_t first) {
+        Span s;
+        if (r.segments.empty()) return s;
+        s.part = first < r.segments.size() ? r.segments[first].part : r.segments.back().part;
+        const size_t end = part_end(r, first, s.part);
+        if (end < r.segments.size()) s.next = r.segments[end].part;
+        return s;
+    }
+
     // One FfmpegSource reading one rendition.
     struct Lane {
         int rendition = -1;
@@ -373,10 +395,12 @@ struct AdaptiveSource::Impl {
         bool ended = false;
         net::SegmentReader *reader = nullptr;  // owned by src
         size_t first = 0;                      // segment the reader started at
+        Span span;                             // of `reader`; guarded by lanes_mutex
         // A bitrate switch in progress: `reader` ends at a segment boundary, then this takes over.
         struct Switch {
             int rendition = -1;
             size_t first = 0;
+            Span span;
             std::unique_ptr<net::SegmentReader> reader;
             // Set: the old rendition's packets from this time on are dropped and the new one takes
             // over there, wherever the old one's download has got to (it may be far ahead).
@@ -580,8 +604,14 @@ struct AdaptiveSource::Impl {
 
     std::vector<net::SegmentPart> parts_from(const Rendition &r, size_t first) const {
         std::vector<net::SegmentPart> parts;
-        if (r.init) parts.push_back(part_of(*r.init));
-        for (size_t i = first; i < r.segments.size(); ++i) parts.push_back(part_of(r.segments[i]));
+        const Span span = span_of(r, first);
+        if (span.part) {
+            if (span.part->init) parts.push_back(part_of(*span.part->init));
+        } else if (r.init) {
+            parts.push_back(part_of(*r.init));
+        }
+        const size_t end = part_end(r, first, span.part);
+        for (size_t i = first; i < end; ++i) parts.push_back(part_of(r.segments[i]));
         return parts;
     }
 
@@ -623,7 +653,7 @@ struct AdaptiveSource::Impl {
         for (const MediaSegment &s : r.segments) seg_us = std::max(seg_us, s.duration_us);
         so.max_parts_ahead = seg_us > 0 ? static_cast<size_t>(std::max<int64_t>(2, (opt.max_ahead_us + seg_us - 1) / seg_us))
                                         : 0;
-        so.open_ended = pres.live && !live_ended;  // the refresher appends what the server publishes next
+        so.open_ended = pres.live && !live_ended && !span_of(r, first).next;  // the refresher appends what the server publishes next
         return std::make_unique<net::SegmentReader>(opt.http, parts_from(r, first), so);
     }
 
@@ -639,6 +669,7 @@ struct AdaptiveSource::Impl {
             return false;
         }
         for (int pass = 0; pass < 2; ++pass) {
+            Span span;
             std::unique_ptr<net::SegmentReader> reader;
             FfmpegSource *s = nullptr;
             std::string first_url;
@@ -652,7 +683,13 @@ struct AdaptiveSource::Impl {
                     *error = "rendition " + r.id + ": no segment " + std::to_string(first);
                     return false;
                 }
-                reader = prebuilt ? std::move(prebuilt) : make_reader(r, first);
+                if (prebuilt) {
+                    span = lane.span;  // the lane took it over with the reader
+                    reader = std::move(prebuilt);
+                } else {
+                    span = span_of(r, first);
+                    reader = make_reader(r, first);
+                }
                 // A live reader that starts after the list's end waits for the refresher's appends.
                 const MediaSegment &at = waiting ? r.segments.back() : r.segments[first];
                 first_url = at.url;
@@ -662,17 +699,23 @@ struct AdaptiveSource::Impl {
                 so.decryption_keys = opt.keys;  // also for encryption the manifest does not declare
                 so.decryption_default_key = sample_key_hex;
                 auto src = std::make_unique<FfmpegSource>(std::move(so));
-                src->set_time_origin(hls ? hls_origin_us : r.time_origin_us);
+                src->set_time_origin(hls ? hls_origin_us : span.part ? origin_of(*span.part) : r.time_origin_us);
                 s = src.get();
                 std::lock_guard<std::mutex> lock(lanes_mutex);
                 lane.src = std::move(src);
                 lane.reader = reader.get();
                 lane.first = first;
+                lane.span = span;
                 lane.pending.reset();
                 lane.ended = false;
                 if (interrupted) s->interrupt();
             }
             if (!s->open_reader(std::move(reader), first_url, error)) {
+                if (pass == 0 && span.part && !interrupted) {
+                    // Opened at the list's end, and what came next was another Period: that one then.
+                    std::lock_guard<std::mutex> plock(pres_mutex);
+                    if (first < r.segments.size() && !same_part(r.segments[first].part, span.part)) continue;
+                }
                 *error = "rendition " + r.id + ": " + *error;
                 return false;
             }
@@ -714,6 +757,10 @@ struct AdaptiveSource::Impl {
     }
 
     // DASH: presentation times from the window start at open, so a live timeline reads like a VOD one.
+    // PeriodPart times are the MPD's own.
+    int64_t origin_of(const PeriodPart &part) const {
+        return part.time_origin_us != kNoTime ? part.time_origin_us + zero_us : kNoTime;
+    }
     void normalize(Presentation &p) const {
         for (Rendition &r : p.renditions) {
             for (MediaSegment &s : r.segments) s.start_us -= zero_us;
@@ -754,32 +801,64 @@ struct AdaptiveSource::Impl {
         for (size_t k = 0; k < fresh.size(); ++k) fresh[k].number = tail.number + static_cast<int64_t>(k) - at;
     }
 
+    // DASH: a SegmentTimeline whose segments are named by $Time$ needs no @startNumber (AWS
+    // MediaPackage's TIME_WITH_TIMELINE leaves it out), and a SegmentList has no numbers at all: each
+    // MPD then counts its sliding window from the same number, and nothing in it looks new. A segment's
+    // time does not change, so the list is numbered on from the segment both have. No change where the
+    // numbers were right.
+    static void renumber_by_time(const Rendition &cur, std::vector<MediaSegment> &fresh) {
+        if (cur.segments.empty() || fresh.empty()) return;
+        const MediaSegment &tail = cur.segments.back();
+        const auto at_time = [](const std::vector<MediaSegment> &list, const MediaSegment &s) {
+            return std::find_if(list.rbegin(), list.rend(), [&](const MediaSegment &o) {
+                return std::abs(o.start_us - s.start_us) * 2 < std::max<int64_t>(1, std::min(o.duration_us, s.duration_us));
+            });
+        };
+        int64_t shift = 0;
+        if (const auto it = at_time(fresh, tail); it != fresh.rend()) {
+            shift = tail.number - it->number;
+        } else if (const auto old = at_time(cur.segments, fresh.back()); old != cur.segments.rend()) {
+            shift = old->number - fresh.back().number;  // an older MPD than the last one (another cache)
+        } else if (fresh.front().start_us > tail.start_us && fresh.front().number <= tail.number) {
+            shift = tail.number + 1 - fresh.front().number;  // the window has moved past everything known
+        }
+        if (shift == 0) return;
+        for (MediaSegment &f : fresh) f.number += shift;
+    }
+
     // Appends segments newer than `cur`'s last to it (HLS: timed on from its end) and to every
     // reader registered for that rendition; finishes them when the list has ended. pres_mutex held.
     void merge(long index, std::vector<MediaSegment> fresh, bool ended) {
         Rendition &cur = pres.renditions[static_cast<size_t>(index)];
         const int64_t last = cur.segments.empty() ? INT64_MIN : cur.segments.back().number;
         if (pres.format == Presentation::Format::Hls) renumber_by_url(cur, fresh);
+        else renumber_by_time(cur, fresh);
         if (!fresh.empty()) window_first[index] = fresh.front().number;
-        std::vector<net::SegmentPart> added;
+        const size_t known = cur.segments.size();
         for (MediaSegment &s : fresh) {
             if (s.number <= last) continue;
             if (pres.format == Presentation::Format::Hls && !cur.segments.empty()) {
                 s.start_us = cur.segments.back().start_us + cur.segments.back().duration_us;
             }
-            added.push_back(part_of(s));
             cur.segments.push_back(std::move(s));
         }
+        auto feed = [&](net::SegmentReader &reader, Span &span) {
+            if (!span.next) {
+                const size_t end = part_end(cur, known, span.part);
+                std::vector<net::SegmentPart> added;
+                for (size_t k = known; k < end; ++k) added.push_back(part_of(cur.segments[k]));
+                if (!added.empty()) reader.append(std::move(added));
+                if (end < cur.segments.size()) {
+                    span.next = cur.segments[end].part;
+                    reader.finish();
+                }
+            }
+            if (ended) reader.finish();
+        };
         std::lock_guard<std::mutex> lock(lanes_mutex);
         for (Lane &l : lanes) {
-            if (l.rendition == index && l.reader != nullptr) {
-                if (!added.empty()) l.reader->append(added);
-                if (ended) l.reader->finish();
-            }
-            if (l.next && l.next->rendition == index && l.next->reader) {
-                if (!added.empty()) l.next->reader->append(added);
-                if (ended) l.next->reader->finish();
-            }
+            if (l.rendition == index && l.reader != nullptr) feed(*l.reader, l.span);
+            if (l.next && l.next->rendition == index && l.next->reader) feed(*l.next->reader, l.next->span);
         }
     }
 
@@ -833,14 +912,14 @@ struct AdaptiveSource::Impl {
         }
         Presentation fresh;
         if (!parse_mpd(mpd_body, mpd_url, &fresh, error, now_us())) return false;
+        join_periods(&fresh);
         normalize(fresh);
         std::lock_guard<std::mutex> lock(pres_mutex);
         for (long i : active) {
             const Rendition &cur = pres.renditions[static_cast<size_t>(i)];
-            auto it = std::find_if(fresh.renditions.begin(), fresh.renditions.end(),
-                                   [&](const Rendition &r) { return r.id == cur.id && r.group == cur.group; });
-            if (it == fresh.renditions.end()) continue;
-            merge(i, std::move(it->segments), !fresh.live);
+            const int from = continuation_of(fresh.renditions, 0, cur);
+            if (from < 0) continue;
+            merge(i, fresh.renditions[static_cast<size_t>(from)].segments, !fresh.live);
         }
         if (!fresh.live) live_ended = true;
         return !fetch_failed;  // *error says why the fetch failed; the last MPD was used
@@ -1115,7 +1194,7 @@ struct AdaptiveSource::Impl {
         }
         std::lock_guard<std::mutex> plock(pres_mutex);
         const Rendition &from = pres.renditions[static_cast<size_t>(v.rendition)];
-        const size_t init = from.init ? 1 : 0;
+        const size_t init = (v.span.part ? v.span.part->init != nullptr : from.init.has_value()) ? 1 : 0;
         if (cut_us != kNoTime && !pres.live && !from.segments.empty() && !to.segments.empty()) {
             // Playlist times are approximate (EXTINF): open the target a second early and let
             // drop_before_us trim what overlaps the old rendition.
@@ -1163,6 +1242,7 @@ struct AdaptiveSource::Impl {
         Lane::Switch sw;
         sw.rendition = to_index;
         sw.first = first;
+        sw.span = span_of(to, first);
         sw.reader = make_reader(to, first);  // prefetches while the old rendition plays out
         std::lock_guard<std::mutex> lock(lanes_mutex);
         v.next = std::move(sw);
@@ -1199,6 +1279,7 @@ struct AdaptiveSource::Impl {
                     lane.next.reset();
                     lane.rendition = sw.rendition;
                     lane.reader = sw.reader.get();
+                    lane.span = sw.span;
                 }
                 StreamFormat fmt;
                 if (!open_lane(lane, sw.first, &fmt, error, std::move(sw.reader))) {
@@ -1206,6 +1287,7 @@ struct AdaptiveSource::Impl {
                     return MediaSource::Read::Error;
                 }
                 if (sw.cut_us != kNoTime) lane.drop_before_us = lane.last_end_us;  // it opened early
+                else if (lane.span.part) lane.drop_before_us = lane.span.part->start_us - zero_us;
                 ++switch_count;
                 if (lane.want_video) {
                     std::lock_guard<std::mutex> plock(pres_mutex);  // the refresher reads it
@@ -1228,6 +1310,28 @@ struct AdaptiveSource::Impl {
                 continue;
             }
             if (r == MediaSource::Read::EndOfStream && !lane.next) {
+                // Live: the list went on in another Period.
+                size_t at = 0;
+                int64_t from_us = kNoTime;
+                {
+                    std::lock_guard<std::mutex> plock(pres_mutex);
+                    std::lock_guard<std::mutex> lock(lanes_mutex);
+                    if (lane.span.next) {
+                        at = part_end(pres.renditions[static_cast<size_t>(lane.rendition)], lane.first, lane.span.part);
+                        from_us = lane.span.next->start_us - zero_us;
+                    }
+                }
+                if (from_us != kNoTime) {
+                    StreamFormat fmt;
+                    if (!open_lane(lane, at, &fmt, error)) {
+                        if (interrupted) return MediaSource::Read::Interrupted;
+                        return MediaSource::Read::Error;
+                    }
+                    lane.drop_before_us = from_us;  // its first segment may begin earlier
+                    WNK_LOGI(kCat, "live: next period at %.1f s, %s from segment %zu", static_cast<double>(from_us) / 1e6,
+                             lane.want_video ? "video" : "audio", at);
+                    continue;
+                }
                 // The Period ended: its continuation in the next Period (own initialisation segment
                 // and timeline offset) plays from its first segment.
                 const int next = pres.renditions[static_cast<size_t>(lane.rendition)].next_period;
@@ -1262,6 +1366,10 @@ struct AdaptiveSource::Impl {
                 const Rendition &cur = pres.renditions[static_cast<size_t>(lane.rendition)];
                 if (cur.next_period >= 0 && cur.period_end_us != kNoTime && p.pts_us != kNoTime && p.pts_us >= cur.period_end_us) {
                     continue;
+                }
+                if (pres.live && p.pts_us != kNoTime) {
+                    std::lock_guard<std::mutex> lock(lanes_mutex);
+                    if (lane.span.next && p.pts_us >= lane.span.next->start_us - zero_us) continue;
                 }
                 if (lane.drop_before_us != kNoTime && p.pts_us != kNoTime &&
                     p.pts_us + std::max<int64_t>(p.duration_us, 1) <= lane.drop_before_us) {
@@ -1459,6 +1567,7 @@ struct AdaptiveSource::Impl {
     struct SubState {
         SubtitleChoice choice;
         size_t next = 0;           // first segment not fetched yet
+        std::shared_ptr<const PeriodPart> part;  // live MP4: the Period `timescale` is from
         bool failed = false;
         uint32_t timescale = 0;    // MP4: from the init segment, once
         size_t cues = 0;
@@ -1496,6 +1605,17 @@ struct AdaptiveSource::Impl {
         std::optional<SubtitleCue> held;  // MP4: a cue split across fragments, joined again
         for (const MediaSegment &seg : todo) {
             if (subs_stop) return false;
+            if (mp4 && seg.part) {
+                if (seg.part->init && !same_part(st.part, seg.part)) {
+                    const MediaSegment &in = *seg.part->init;
+                    if (!fetch(in.url, &in.range, &body, nullptr, &error, Ctx::Subtitles) ||
+                        !parse_wvtt_init(reinterpret_cast<const uint8_t *>(body.data()), body.size(), &st.timescale, &error)) {
+                        return fail();
+                    }
+                }
+                st.part = seg.part;
+                if (seg.part->time_origin_us != kNoTime) origin = origin_of(*seg.part);
+            }
             if (!fetch(seg.url, &seg.range, &body, nullptr, &error, Ctx::Subtitles)) return fail();
             ++st.next;
             if (mp4) {
@@ -1928,7 +2048,8 @@ bool AdaptiveSource::open(const std::string &uri, std::string *error) {
         m.mpd_url = final_url;
         m.mpd_fetched_us = Impl::steady_us();
     }
-    m.resolve_keys();
+    m.resolve_keys();  // of every Period
+    if (!hls && m.pres.live) join_periods(&m.pres);
     m.video = choose_video(m.pres, m.opt);
     if (m.video < 0) {
         const bool encrypted = std::any_of(m.pres.renditions.begin(), m.pres.renditions.end(),

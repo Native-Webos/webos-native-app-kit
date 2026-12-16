@@ -9,6 +9,7 @@
 #include "wnk/media/adaptive_source.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <atomic>
@@ -904,6 +905,142 @@ TEST("adaptive source live: DASH segments are followed by the clock between MPD 
     CHECK(run.ordered && run.timed);
     std::printf("  longest wait between video packets %.2f s\n", run.max_gap);
     CHECK(run.max_gap < 3.5);  // a segment every 2 s, not one MPD's worth every 8 s
+}
+
+TEST("adaptive source live: a DASH SegmentTimeline window without @startNumber is followed by segment time") {
+    SKIP_UNLESS_READY();
+    // Segments named by $Time$ need no @startNumber, so every MPD counts its window from 1 again (AWS
+    // MediaPackage's TIME_WITH_TIMELINE): followed by number nothing was ever new, and playback stopped
+    // when the window first listed ran out (30 s on the LG C1). Second round: the window also grows as
+    // it slides, so some of its numbers are new, but the wrong ones.
+    const std::string d = env("WNK_TEST_FILES_DIR");
+    for (int n = 1; n <= 5; ++n) {
+        for (const char *rep : {"0", "1"}) {
+            char from[32];
+            std::snprintf(from, sizeof from, "/d-%s-%05d.m4s", rep, n);
+            std::filesystem::copy_file(d + from, d + "/dw-" + rep + "-" + std::to_string((n - 1) * 2000000) + ".m4s",
+                                       std::filesystem::copy_options::overwrite_existing);
+        }
+    }
+    struct Window {
+        int first, last;
+    };
+    const std::vector<std::vector<Window>> rounds = {{{1, 3}, {2, 4}, {3, 5}}, {{1, 3}, {2, 5}}};
+    for (const auto &windows : rounds) {
+        auto mpd = [&](Window w, bool dynamic) {
+            const std::string tmpl = "<SegmentTemplate timescale=\"1000000\" initialization=\"d-init-$RepresentationID$.m4s\" "
+                                     "media=\"dw-$RepresentationID$-$Time$.m4s\"><SegmentTimeline><S t=\"" +
+                                     std::to_string((w.first - 1) * 2000000) + "\" d=\"2000000\" r=\"" +
+                                     std::to_string(w.last - w.first) + "\"/></SegmentTimeline></SegmentTemplate>";
+            std::string m = "<?xml version=\"1.0\"?><MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" ";
+            m += dynamic ? "type=\"dynamic\" availabilityStartTime=\"1970-01-01T00:00:00Z\" minimumUpdatePeriod=\"PT1S\""
+                         : "type=\"static\" mediaPresentationDuration=\"PT10S\"";
+            m += "><Period id=\"0\" start=\"PT0S\"><AdaptationSet id=\"0\" contentType=\"video\">" + tmpl +
+                 "<Representation id=\"0\" mimeType=\"video/mp4\" codecs=\"avc1.64000d\" bandwidth=\"312164\" width=\"320\" height=\"240\"/>"
+                 "</AdaptationSet><AdaptationSet id=\"1\" contentType=\"audio\">" + tmpl +
+                 "<Representation id=\"1\" mimeType=\"audio/mp4\" codecs=\"mp4a.40.2\" bandwidth=\"69000\" audioSamplingRate=\"48000\"/>"
+                 "</AdaptationSet></Period></MPD>";
+            write_file(d + "/dw.mpd", m);
+        };
+        mpd(windows[0], true);
+        std::atomic<bool> stop{false};
+        std::thread server([&] {
+            for (size_t k = 1; k <= windows.size(); ++k) {
+                for (int i = 0; i < 44 && !stop; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                if (!stop) mpd(windows[std::min(k, windows.size() - 1)], k < windows.size());  // the last one ends it
+            }
+        });
+        AdaptiveSource s(options());
+        std::string err;
+        const bool opened = s.open(url("dw.mpd"), &err);
+        LiveRun run;
+        if (opened) {
+            CHECK(s.presentation().live);
+            CHECK_EQ(s.presentation().renditions[0].segments.size(), size_t{3});
+            run = play_live(s);
+        }
+        stop = true;
+        server.join();
+        REQUIRE(opened);
+        CHECK(run.end == MediaSource::Read::EndOfStream);
+        CHECK_EQ(run.video, size_t{250});
+        CHECK(run.ordered && run.timed);
+    }
+}
+
+TEST("adaptive source live: DASH goes on into the Period that follows, and the window leaves the first") {
+    SKIP_UNLESS_READY();
+    // As live origins publish a programme change: the Period gets a @duration, a second one
+    // starts with its own presentationTimeOffset, and later the first is no longer listed. Only the
+    // first Period used to be read: playback stopped when it ran out. The clip's segments 1-3 are the
+    // first Period (to 6 s) and 4-5 the second. Second round: the numbers start again in the second
+    // Period and its ids are others. Third: both are there from the start.
+    const std::string d = env("WNK_TEST_FILES_DIR");
+    for (int n = 4; n <= 5; ++n) {
+        for (const char *rep : {"0", "1"}) {
+            char from[32];
+            std::snprintf(from, sizeof from, "/d-%s-%05d.m4s", rep, n);
+            std::filesystem::copy_file(d + from, d + "/dp-" + rep + "-" + std::to_string(n - 3) + ".m4s",
+                                       std::filesystem::copy_options::overwrite_existing);
+        }
+    }
+    struct Listed {
+        int a0, a1, b0, b1;  // segments of the first and the second Period (0: none)
+    };
+    struct Round {
+        std::vector<Listed> lists;
+        bool renamed;
+    };
+    const std::vector<Round> rounds = {{{{1, 2, 0, 0}, {1, 3, 4, 4}, {3, 3, 4, 5}, {0, 0, 4, 5}}, false},
+                                       {{{1, 3, 0, 0}, {2, 3, 4, 4}, {0, 0, 4, 5}}, true},
+                                       {{{1, 3, 4, 4}, {0, 0, 4, 5}}, false}};
+    for (const Round &round : rounds) {
+        auto period = [&](bool second, int first, int last, bool closed) {
+            const bool renamed = second && round.renamed;
+            std::string out = second ? "<Period id=\"8568\" start=\"PT6S\">"
+                                     : std::string("<Period id=\"8162\" start=\"PT0S\"") + (closed ? " duration=\"PT6S\">" : ">");
+            for (int rep = 0; rep < 2; ++rep) {
+                const std::string r = std::to_string(rep);
+                out += "<AdaptationSet id=\"" + r + (renamed ? "x" : "") + "\" contentType=\"" + (rep == 0 ? "video" : "audio") +
+                       "\"><SegmentTemplate timescale=\"1000\" startNumber=\"" + std::to_string(renamed ? first - 3 : first) +
+                       "\" presentationTimeOffset=\"" + (second ? "6000" : "0") + "\" initialization=\"d-init-" + r +
+                       ".m4s\" media=\"" + (renamed ? "dp-" + r + "-$Number$" : "d-" + r + "-$Number%05d$") +
+                       ".m4s\"><SegmentTimeline><S t=\"" + std::to_string((first - 1) * 2000) + "\" d=\"2000\" r=\"" +
+                       std::to_string(last - first) + "\"/></SegmentTimeline></SegmentTemplate><Representation id=\"" + r +
+                       (renamed ? "x" : "") + "\" mimeType=\"" + (rep == 0 ? "video/mp4" : "audio/mp4") + "\" codecs=\"" +
+                       (rep == 0 ? "avc1.64000d" : "mp4a.40.2") + "\" bandwidth=\"" + (rep == 0 ? "312164" : "69000") + "\"" +
+                       (rep == 0 ? " width=\"320\" height=\"240\"" : "") + "/></AdaptationSet>";
+            }
+            return out + "</Period>";
+        };
+        auto mpd = [&](const Listed &l, bool dynamic) {
+            std::string m = "<?xml version=\"1.0\"?><MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" ";
+            m += dynamic ? "type=\"dynamic\" availabilityStartTime=\"1970-01-01T00:00:00Z\" minimumUpdatePeriod=\"PT1S\">"
+                         : "type=\"static\" mediaPresentationDuration=\"PT10S\">";
+            if (l.a0 > 0) m += period(false, l.a0, l.a1, l.b0 > 0);
+            if (l.b0 > 0) m += period(true, l.b0, l.b1, false);
+            write_file(d + "/dp.mpd", m + "</MPD>");
+        };
+        mpd(round.lists[0], true);
+        std::atomic<bool> stop{false};
+        std::thread server([&] {
+            for (size_t k = 1; k <= round.lists.size(); ++k) {
+                for (int i = 0; i < 44 && !stop; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                if (!stop) mpd(round.lists[std::min(k, round.lists.size() - 1)], k < round.lists.size());  // the last one ends it
+            }
+        });
+        AdaptiveSource s(options());
+        std::string err;
+        const bool opened = s.open(url("dp.mpd"), &err);
+        LiveRun run;
+        if (opened) run = play_live(s);
+        stop = true;
+        server.join();
+        REQUIRE(opened);
+        CHECK(run.end == MediaSource::Read::EndOfStream);
+        CHECK_EQ(run.video, size_t{250});
+        CHECK(run.ordered && run.timed);
+    }
 }
 
 TEST("adaptive source: HLS behind Referer, Origin and a cookie the playlist sets") {

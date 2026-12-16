@@ -290,6 +290,9 @@ bool dash_segments(const SegmentInfo &si, const std::string &base, const std::st
     const int64_t start_number = i64_or(si.get("startNumber"), 1);
     const int64_t duration = i64_or(si.get("duration"), 0);
     r->time_origin_us = ticks_to_us(pto, timescale) - period_start_us;
+    // Live: the clock says what has arrived, until the Period is over.
+    const bool by_now = clock.live && clock.elapsed_us != kNoTime &&
+                        (period_duration_us == kNoTime || clock.elapsed_us < period_duration_us);
 
     auto add = [&](std::string url, ByteRange range, int64_t t, int64_t d, int64_t number) -> bool {
         if (r->segments.size() >= kMaxSegments) {
@@ -334,7 +337,7 @@ bool dash_segments(const SegmentInfo &si, const std::string &base, const std::st
                     int64_t until = -1;
                     if (k + 1 < entries.size() && entries[k + 1]->attribute("t") != nullptr) {
                         until = i64_or(entries[k + 1]->attribute("t"), -1);
-                    } else if (clock.live && clock.elapsed_us != kNoTime) {
+                    } else if (by_now) {
                         until = pto + clock.elapsed_us / 1000000 * timescale + (clock.elapsed_us % 1000000) * timescale / 1000000;
                     } else if (period_duration_us != kNoTime) {
                         until = pto + period_duration_us / 1000000 * timescale +
@@ -345,8 +348,8 @@ bool dash_segments(const SegmentInfo &si, const std::string &base, const std::st
                         return false;
                     }
                     // Live: only segments that have fully arrived; otherwise up to the period's end.
-                    const bool by_clock = clock.live && clock.elapsed_us != kNoTime &&
-                                          !(k + 1 < entries.size() && entries[k + 1]->attribute("t") != nullptr);
+                    const bool by_clock = by_now && !(k + 1 < entries.size() && entries[k + 1]->attribute("t") != nullptr);
+                    if (by_clock && until <= t) continue;  // a Period announced before it starts
                     repeat = until > t ? (by_clock ? (until - t) / d : (until - t + d - 1) / d) - 1 : 0;
                     if (repeat < 0) continue;  // not even the first has arrived
                 }
@@ -373,7 +376,7 @@ bool dash_segments(const SegmentInfo &si, const std::string &base, const std::st
                 *error = "bad segment duration";
                 return false;
             }
-            const int64_t last = clock.elapsed_us / dur_us - 1;  // the newest complete segment
+            const int64_t last = (by_now ? clock.elapsed_us : period_duration_us + dur_us - 1) / dur_us - 1;  // the newest complete segment
             const int64_t first = std::max<int64_t>(0, (clock.elapsed_us - clock.window_us) / dur_us);
             for (int64_t n = first; n <= last; ++n) {
                 const int64_t t = pto + n * duration;
@@ -706,31 +709,54 @@ int dolby_vision_profile(const std::string &codec) {
     return end != codec.c_str() + dot + 1 && p >= 0 && p < 100 ? static_cast<int>(p) : -1;
 }
 
-// Each rendition of the previous Period [prev, cur) continues in the Period [cur, end): the same
-// AdaptationSet and Representation ids, else the same type and language at the closest bandwidth.
+// Each rendition of the previous Period [prev, cur) continues in the Period [cur, end).
 void link_periods(std::vector<Rendition> &rs, size_t prev, size_t cur) {
-    for (size_t i = prev; i < cur; ++i) {
-        Rendition &a = rs[i];
-        int best = -1;
-        for (size_t j = cur; j < rs.size(); ++j) {
-            const Rendition &b = rs[j];
-            if (b.type == a.type && b.group == a.group && b.id == a.id && !a.id.empty()) {
-                best = static_cast<int>(j);
-                break;
-            }
-        }
-        if (best < 0) {
-            int64_t gap = INT64_MAX;
-            for (size_t j = cur; j < rs.size(); ++j) {
-                const Rendition &b = rs[j];
-                if (b.type != a.type || b.language != a.language) continue;
-                if (codec_from_rfc6381(b.codecs, b.type) != codec_from_rfc6381(a.codecs, a.type)) continue;
-                const int64_t d = b.bandwidth > a.bandwidth ? b.bandwidth - a.bandwidth : a.bandwidth - b.bandwidth;
-                if (d < gap) gap = d, best = static_cast<int>(j);
-            }
-        }
-        a.next_period = best;
+    for (size_t i = prev; i < cur; ++i) rs[i].next_period = continuation_of(rs, cur, rs[i]);
+}
+
+int continuation_of(const std::vector<Rendition> &rs, size_t from, const Rendition &a) {
+    for (size_t j = from; j < rs.size(); ++j) {
+        const Rendition &b = rs[j];
+        if (b.type == a.type && b.group == a.group && b.id == a.id && !a.id.empty()) return static_cast<int>(j);
     }
+    int best = -1;
+    int64_t gap = INT64_MAX;
+    for (size_t j = from; j < rs.size(); ++j) {
+        const Rendition &b = rs[j];
+        if (b.type != a.type || b.language != a.language) continue;
+        if (codec_from_rfc6381(b.codecs, b.type) != codec_from_rfc6381(a.codecs, a.type)) continue;
+        const int64_t d = b.bandwidth > a.bandwidth ? b.bandwidth - a.bandwidth : a.bandwidth - b.bandwidth;
+        if (d < gap) gap = d, best = static_cast<int>(j);
+    }
+    return best;
+}
+
+void join_periods(Presentation *p) {
+    std::vector<Rendition> &rs = p->renditions;
+    size_t first = 0;
+    while (first < rs.size() && rs[first].period == 0) ++first;
+    for (size_t i = 0; i < first; ++i) {
+        std::vector<MediaSegment> all;
+        int lists = 0;
+        for (int k = static_cast<int>(i); k >= 0; k = rs[static_cast<size_t>(k)].next_period) {
+            Rendition &r = rs[static_cast<size_t>(k)];
+            auto part = std::make_shared<PeriodPart>();
+            part->start_us = r.period_start_us;
+            part->time_origin_us = r.time_origin_us;
+            if (r.init) part->init = std::make_shared<MediaSegment>(*r.init);
+            if (!r.segments.empty()) ++lists;
+            // A copy: two renditions may continue in the same one.
+            for (MediaSegment s : r.segments) {
+                s.part = part;
+                all.push_back(std::move(s));
+            }
+        }
+        // Segment numbers may start again in each Period.
+        for (size_t k = 1; lists > 1 && k < all.size(); ++k) all[k].number = all[0].number + static_cast<int64_t>(k);
+        rs[i].segments = std::move(all);
+    }
+    for (size_t i = 0; i < first; ++i) rs[i].next_period = -1;
+    rs.resize(first);
 }
 
 bool parse_mpd(const std::string &doc, const std::string &url, Presentation *out, std::string *error, int64_t now_epoch_us) {
@@ -808,22 +834,21 @@ bool parse_mpd(const std::string &doc, const std::string &url, Presentation *out
         if (k + 1 < periods.size() && starts[k + 1] != kNoTime && starts[k] != kNoTime) durations[k] = starts[k + 1] - starts[k];
         else if (k + 1 == periods.size() && mpd_duration != kNoTime && starts[k] != kNoTime) durations[k] = mpd_duration - starts[k];
     }
-    // A dynamic MPD keeps its first Period; a static one plays them in order while their times are known.
+    // Periods follow each other while their times are known.
     size_t used = 1;
-    if (!out->live) {
-        while (used < periods.size() && starts[used] != kNoTime && durations[used - 1] != kNoTime) ++used;
-    }
+    while (used < periods.size() && starts[used] != kNoTime && durations[used - 1] != kNoTime) ++used;
     out->duration_us = mpd_duration != kNoTime ? mpd_duration : durations[0];
     if (!out->live && used > 1 && mpd_duration == kNoTime && durations[used - 1] != kNoTime) {
         out->duration_us = starts[used - 1] + durations[used - 1];
     }
     LiveClock clock;
     clock.live = out->live;
+    int64_t live_now = kNoTime;  // now - availabilityStartTime
     if (out->live) {
         if (out->time_shift_us != kNoTime) clock.window_us = out->time_shift_us;
         if (now_epoch_us != kNoTime) {
             const int64_t ast = out->availability_start_us != kNoTime ? out->availability_start_us : 0;
-            clock.elapsed_us = now_epoch_us - ast - starts[0];
+            live_now = now_epoch_us - ast;
         }
         out->duration_us = kNoTime;
     }
@@ -834,6 +859,8 @@ bool parse_mpd(const std::string &doc, const std::string &url, Presentation *out
         const XmlNode *period = periods[pk];
         const int64_t period_start = starts[pk], period_duration = durations[pk];
         const size_t begin = out->renditions.size();
+        if (live_now != kNoTime) clock.elapsed_us = live_now - period_start;
+        bool announced = false;  // live: a later Period whose segments cannot be listed yet
         const std::string period_base = base_url_of(period, mpd_base);
         SegmentInfo period_si;
         bool period_template = false, period_list = false;
@@ -909,6 +936,10 @@ bool parse_mpd(const std::string &doc, const std::string &url, Presentation *out
                 std::string why;
                 if (!dash_segments(si, base, r.id, r.bandwidth, period_start, period_duration, is_template, is_list, &r, clock,
                                    &why)) {
+                    if (out->live && pk > 0) {
+                        announced = true;
+                        break;
+                    }
                     *error = "Representation " + r.id + ": " + why;
                     return false;
                 }
@@ -950,6 +981,10 @@ bool parse_mpd(const std::string &doc, const std::string &url, Presentation *out
                 }
                 out->renditions.push_back(std::move(r));
             }
+        }
+        if (announced) {
+            out->renditions.resize(begin);
+            break;
         }
         for (size_t i = begin; i < out->renditions.size(); ++i) {
             Rendition &r = out->renditions[i];

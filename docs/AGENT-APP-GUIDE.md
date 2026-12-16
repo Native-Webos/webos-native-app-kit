@@ -785,8 +785,8 @@ A static MPD may have several Periods (chapters, inserted clips). Each rendition
 matching one of the next Period (same AdaptationSet and Representation ids, else same type, language
 and codec at the closest bandwidth); the source opens it at the Period's end and clips packets to each
 Period, and seeks land in the Period holding the target. Tracks, subtitles and bitrate choice come from
-the first Period; a rendition with no match in the next Period ends there. A live (dynamic) MPD plays
-its first Period. WebM renditions (VP9, Opus) play too, indexed by the file's Cues.
+the first Period; a rendition with no match in the next Period ends there. A live (dynamic) MPD is
+followed from Period to Period as the server adds and drops them. WebM renditions (VP9, Opus) play too, indexed by the file's Cues.
 
 Subtitles the FFmpeg source can decode (SubRip, ASS/SSA, WebVTT, MP4 timed text, PGS, DVD, DVB)
 become cues. ASS/SSA tracks also keep their script header (`TrackInfo::ass_header`), their raw events

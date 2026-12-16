@@ -54,7 +54,8 @@
 //
 // Several Periods (static DASH): each lane plays its rendition's continuation (Rendition::next_period)
 // when a Period ends, and a seek starts in the Period holding the target. Bitrate switching and
-// subtitles follow the first Period's renditions only.
+// subtitles follow the first Period's renditions only. Live DASH joins its Periods instead
+// (join_periods): one list per rendition, which a lane follows from Period to Period.
 // WebM renditions (VP9, Opus) play like fMP4 ones; with SegmentBase their Cues are the index.
 // HLS audio in groups per variant follows the video's variant into its group (the same language,
 // codec and channels), and the copies in each group are one audio track.

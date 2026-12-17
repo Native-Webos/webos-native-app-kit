@@ -323,6 +323,18 @@ std::vector<std::string> Label::wrap(const render::Renderer &r, const render::Te
         const bool last = static_cast<int>(out.size()) + 1 == max_lines;
         const size_t nl = text.find('\n', pos);
         const size_t para_end = nl == std::string::npos ? n : nl;
+        if (para_end == pos) {
+            // An empty line, as between two paragraphs. Without this the newline itself was taken as
+            // a word too long for the line and drawn as a missing glyph.
+            if (text.find_first_not_of(" \n", pos) == std::string::npos) break;
+            if (last) {
+                out.push_back(ellipsize({}));
+                break;
+            }
+            out.emplace_back();
+            pos = para_end + 1;
+            continue;
+        }
 
         // Longest run of whole words from pos that fits.
         size_t end = pos;  // exclusive end of the accepted text

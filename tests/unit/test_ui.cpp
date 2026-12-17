@@ -208,6 +208,16 @@ TEST("label: wraps on spaces, breaks long words, ellipsises the last line") {
     lines = Label::wrap(r, s, "first\nsecond", 500, 3);
     REQUIRE(lines.size() == 2);
     CHECK_EQ(lines[1], std::string("second"));
+    // Empty lines stay empty (a newline is never drawn), count against max_lines, and none trail.
+    lines = Label::wrap(r, s, "first\n\n\nsecond\n\n", 500, 5);
+    REQUIRE(lines.size() == 4);
+    CHECK_EQ(lines[1], std::string());
+    CHECK_EQ(lines[2], std::string());
+    CHECK_EQ(lines[3], std::string("second"));
+    lines = Label::wrap(r, s, "first\n\n\nsecond", 500, 3);
+    REQUIRE(lines.size() == 3);
+    CHECK_EQ(lines[1], std::string());
+    CHECK_EQ(lines[2], std::string("\xE2\x80\xA6"));
     // Multi-byte code points are never split.
     lines = Label::wrap(r, s, "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9", 20, 3);
     REQUIRE(lines.size() == 2);

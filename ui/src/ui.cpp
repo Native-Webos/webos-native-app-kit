@@ -605,7 +605,7 @@ void Ui::draw_toasts() {
     const bool span = toast_right_ > toast_left_;
     const float centre = span ? (toast_left_ + toast_right_) * 0.5f : canvas_.w * 0.5f;
     const float x = std::clamp(centre - w * 0.5f - 44, 24.0f, std::max(24.0f, canvas_.w - w - 88 - 24));
-    const Rect box{span ? x : (canvas_.w - w) * 0.5f - 44, canvas_.h - theme_.toast_bottom + (1 - a) * 16, w + 88, h};
+    const Rect box{span ? x : (canvas_.w - w) * 0.5f - 44, canvas_.h - toast_bottom() + (1 - a) * 16, w + 88, h};
     r_.fill_rect(box, theme_.toast.with_alpha(theme_.toast.a * a), h * 0.5f);
     r_.draw_text(s, {box.x + 44, box.y + 18 + r_.ascent(s)}, t.text);
 }

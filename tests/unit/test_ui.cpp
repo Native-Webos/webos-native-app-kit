@@ -650,6 +650,27 @@ TEST("dialog: Back never reaches the navigator underneath") {
     CHECK_EQ(env.ui.dialog_count(), size_t{1});
 }
 
+TEST("toast: a screen may raise it above its own controls") {
+    Env env;
+    auto last_y = [&env](const std::string &text) {
+        float y = -1;
+        for (const auto &t : env.r.texts) {
+            if (t.text == text) y = t.baseline.y;
+        }
+        return y;
+    };
+    CHECK_EQ(env.ui.toast_bottom(), env.ui.theme().toast_bottom);
+    env.ui.toast("Zoom", 10000);
+    env.frames(40);  // faded in
+    const float low = last_y("Zoom");
+    env.ui.set_toast_bottom(400);
+    env.frame();
+    CHECK_EQ(last_y("Zoom"), low - (400 - env.ui.theme().toast_bottom));
+    env.ui.set_toast_bottom(0);  // the theme's again
+    env.frame();
+    CHECK_EQ(last_y("Zoom"), low);
+}
+
 TEST("toast: shown, then gone after its duration") {
     Env env;
     env.ui.toast("Saved", 1000);

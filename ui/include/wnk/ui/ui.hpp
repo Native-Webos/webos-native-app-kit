@@ -189,6 +189,10 @@ class Ui {
     // stay clear of a side panel; (0, 0): the whole width, the default. A toast wider than the span
     // still stays on the screen.
     void set_toast_span(float left, float right) { toast_left_ = left, toast_right_ = right; }
+    // How far above the screen's bottom edge the toast's top is, for a screen with its own controls
+    // there (a player's timeline); 0: theme().toast_bottom, the default.
+    void set_toast_bottom(float bottom) { toast_bottom_ = bottom; }
+    float toast_bottom() const { return toast_bottom_ > 0 ? toast_bottom_ : theme_.toast_bottom; }
 
     // ---- helpers for widgets -----------------------------------------------------------------------
     // Destroys `v` at the start of the next entry point (handle/update/draw/sync).
@@ -255,6 +259,7 @@ class Ui {
     };
     std::deque<Toast> toasts_;
     float toast_left_ = 0, toast_right_ = 0;  // set_toast_span
+    float toast_bottom_ = 0;                  // set_toast_bottom
     // Pointer.
     bool pointer_active_ = false;
     std::vector<ViewId> rehovered_;  // views a frame's re-hover focused since the pointer last moved or scrolled

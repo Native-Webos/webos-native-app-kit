@@ -120,7 +120,18 @@ struct VideoFormat {
     // Dual-layer streams (an enhancement layer, profile 7) report -1: only the base layer is fed.
     int dolby_vision_profile = -1;
     VideoColour colour{};
+    // The shape of one pixel (sample aspect ratio), as the container or the codec states it: 0/0 when
+    // neither does, which means square. Anamorphic video (a 720x576 DVD frame shown at 16:9) is not 1/1.
+    int sar_num = 0, sar_den = 0;
 };
+
+// Width over height of the picture as it is meant to be seen: the frame scaled by its pixel shape.
+// 0 for a format without a size.
+inline double display_aspect_ratio(const VideoFormat &v) {
+    if (v.width <= 0 || v.height <= 0) return 0;
+    const double sar = v.sar_num > 0 && v.sar_den > 0 ? static_cast<double>(v.sar_num) / v.sar_den : 1.0;
+    return v.width * sar / v.height;
+}
 struct AudioFormat {
     CodecId codec = CodecId::Unknown;  // PcmS16 when the source decodes in software, Ac3 when it re-encodes
     int sample_rate = 0;

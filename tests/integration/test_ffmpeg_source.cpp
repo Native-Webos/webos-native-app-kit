@@ -155,6 +155,26 @@ TEST("ffmpeg source: MP4 H.264 + AAC → Annex-B video with SPS/PPS at keyframes
     CHECK(pcm >= size_t{48000 * 4 * 19 / 10} && pcm <= size_t{48000 * 4 * 22 / 10});
 }
 
+TEST("ffmpeg source: the pixel shape (anamorphic 720x576 at 16:9) and the picture's width over height") {
+    SKIP_WITHOUT_FFMPEG();
+    REQUIRE(make_clip("anamorphic.mp4", "libx264", "aac", "-vf scale=720:576,setsar=64/45"));
+    REQUIRE(make_clip("h264_aac.mp4", "libx264", "aac"));
+    std::string err;
+    FfmpegSource s;
+    REQUIRE(s.open("file://" + dir() + "/anamorphic.mp4", &err));
+    StreamFormat f;
+    REQUIRE(s.select(s.info().best(TrackType::Video)->index, -1, ndl_like_caps(), &f, &err));
+    REQUIRE(f.video.has_value());
+    CHECK_EQ(f.video->sar_num, 64);
+    CHECK_EQ(f.video->sar_den, 45);
+    CHECK(std::abs(display_aspect_ratio(*f.video) - 16.0 / 9.0) < 0.001);
+    FfmpegSource square;
+    REQUIRE(square.open("file://" + dir() + "/h264_aac.mp4", &err));
+    REQUIRE(square.select(square.info().best(TrackType::Video)->index, -1, ndl_like_caps(), &f, &err));
+    CHECK(std::abs(display_aspect_ratio(*f.video) - 320.0 / 240.0) < 0.001);
+    CHECK_EQ(display_aspect_ratio(VideoFormat{}), 0.0);
+}
+
 TEST("ffmpeg source: MKV HEVC + AC-3 5.1 → VPS/SPS/PPS before keyframes, audio downmixed to stereo") {
     SKIP_WITHOUT_FFMPEG();
     if (!make_clip("hevc_ac3.mkv", "libx265 -x265-params log-level=error", "ac3", "-ac 6")) {

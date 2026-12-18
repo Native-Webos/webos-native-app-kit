@@ -1146,6 +1146,12 @@ bool FfmpegSource::select(int video_track, int audio_track, const BackendCaps &c
         }
         out->video = VideoFormat{t->codec, t->width, t->height, t->frame_rate};
         out->video->colour = colour_of(par);
+        // The container's pixel shape (MP4 pasp, Matroska display size), else the codec's (H.264/HEVC VUI).
+        const AVRational sar = av_guess_sample_aspect_ratio(m.fmt, const_cast<AVStream *>(st), nullptr);
+        if (sar.num > 0 && sar.den > 0) {
+            out->video->sar_num = sar.num;
+            out->video->sar_den = sar.den;
+        }
         m.dovi_p7 = m.dovi_in_band = m.dovi_drop = false;
         // Dolby Vision configuration record (MP4 dvcC/dvvC, Matroska block addition mapping).
         if (const AVPacketSideData *sd = av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data,

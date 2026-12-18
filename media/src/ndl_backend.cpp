@@ -21,6 +21,13 @@
 namespace wnk::media {
 namespace {
 
+// NDL takes a destination only, with no source crop: an area past the screen's edges (a zoomed
+// picture) is cut to the screen, so the picture is squeezed into it rather than refused.
+Rect on_screen(const Rect &area) {
+    const Rect a = area.intersect(Rect{0, 0, 1920, 1080});
+    return a.empty() ? Rect{0, 0, 1920, 1080} : a;
+}
+
 constexpr const char *kCat = "ndl";
 constexpr const char *kLib = "libNDL_directmedia.so.1";
 // After a splice the new content starts this far after the last PTS fed.
@@ -342,7 +349,7 @@ bool NdlBackend::load_locked(std::unique_lock<std::mutex> &lock, const StreamFor
     format_ = format;
     video_fed_ = audio_fed_ = 0;
     splice_.reset();
-    const Rect a = area_set_ ? area_ : Rect{0, 0, 1920, 1080};
+    const Rect a = area_set_ ? on_screen(area_) : Rect{0, 0, 1920, 1080};
     const int ar = g_api.set_area(static_cast<int>(a.x), static_cast<int>(a.y), static_cast<int>(a.w), static_cast<int>(a.h));
     WNK_LOGI(kCat, "NDL_DirectVideoSetArea(%.0f, %.0f, %.0f, %.0f) -> %d", a.x, a.y, a.w, a.h, ar);
     return true;
@@ -438,9 +445,9 @@ void NdlBackend::set_area(const Rect &pixels) {
     area_ = pixels;
     area_set_ = true;
     if (loaded_ && !g_releasing) {
-        const int rc = g_api.set_area(static_cast<int>(pixels.x), static_cast<int>(pixels.y), static_cast<int>(pixels.w),
-                                      static_cast<int>(pixels.h));
-        WNK_LOGI(kCat, "NDL_DirectVideoSetArea(%.0f, %.0f, %.0f, %.0f) -> %d", pixels.x, pixels.y, pixels.w, pixels.h, rc);
+        const Rect a = on_screen(pixels);
+        const int rc = g_api.set_area(static_cast<int>(a.x), static_cast<int>(a.y), static_cast<int>(a.w), static_cast<int>(a.h));
+        WNK_LOGI(kCat, "NDL_DirectVideoSetArea(%.0f, %.0f, %.0f, %.0f) -> %d", a.x, a.y, a.w, a.h, rc);
     }
 }
 

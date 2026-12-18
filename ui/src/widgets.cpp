@@ -59,17 +59,39 @@ Box &Box::set_justify(Align a) {
 }
 
 Size Box::measure_content(Ui &ui, Size available) {
-    float main = 0, cross = 0;
+    const bool horiz = axis_ == Axis::Horizontal;
+    const float room = horiz ? available.w : available.h;
+    float main = 0, cross = 0, weights = 0;
     int n = 0;
+    // Children that fill get what the others leave (layout_content), so they are measured at that size
+    // once the others are known: wrapped text beside a button is as tall here as it is laid out.
     for (const auto &c : children()) {
         if (!c->visible()) continue;
+        ++n;
+        const Dim d = horiz ? c->width() : c->height();
+        if (d.kind == Dim::Fill && std::isfinite(room)) {
+            weights += d.value > 0 ? d.value : 1;
+            continue;
+        }
         const Size m = c->measure(ui, available);
         main += main_of(axis_, m);
         cross = std::max(cross, cross_of(axis_, m));
-        ++n;
     }
-    if (n > 1) main += gap_ * static_cast<float>(n - 1);
-    return axis_ == Axis::Horizontal ? Size{main, cross} : Size{cross, main};
+    const float gaps = n > 1 ? gap_ * static_cast<float>(n - 1) : 0;
+    if (weights > 0) {
+        const float left = std::max(0.0f, room - main - gaps);
+        for (const auto &c : children()) {
+            if (!c->visible()) continue;
+            const Dim d = horiz ? c->width() : c->height();
+            if (d.kind != Dim::Fill) continue;
+            const float share = left * (d.value > 0 ? d.value : 1) / weights;
+            const Size m = c->measure(ui, horiz ? Size{share, available.h} : Size{available.w, share});
+            main += main_of(axis_, m);
+            cross = std::max(cross, cross_of(axis_, m));
+        }
+    }
+    main += gaps;
+    return horiz ? Size{main, cross} : Size{cross, main};
 }
 
 void Box::layout_content(Ui &ui, const Rect &content) {

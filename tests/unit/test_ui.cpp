@@ -144,6 +144,27 @@ TEST("row: fixed, auto and fill children share the width with gaps") {
     CHECK_EQ(c.frame(), (Rect{415, 0, 585, 100}));
 }
 
+TEST("row: text that fills is measured at the width it is given") {
+    // A setting's description beside its switch: wrapped at the width the switch leaves, the row is as
+    // tall as the text, and what follows starts below it.
+    Env env;
+    auto &col = env.ui.root().add<Column>(0);
+    col.set_width(Dim::fixed(600));
+    auto &row = col.add<Row>(10);
+    row.set_width(Dim::fill());
+    auto &text = row.add<Label>("aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj");
+    text.set_max_lines(10).set_width(Dim::fill());
+    auto &control = row.add<View>();
+    control.set_size(300, 40);
+    auto &next = col.add<View>();
+    next.set_size(100, 20);
+    env.ui.sync();
+    CHECK_EQ(text.frame().w, 290.0f);
+    CHECK(text.frame().h > 80.0f);  // more lines than at the column's whole width
+    CHECK_EQ(row.frame().h, text.frame().h);
+    CHECK_EQ(next.frame().y, row.frame().y + row.frame().h);
+}
+
 TEST("column: padding, cross alignment and justify") {
     Env env;
     auto &col = env.ui.root().add<Column>(20);
